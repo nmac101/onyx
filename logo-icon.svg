@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="75 88.5 364 338" width="364" height="338">
+  <title>Onyx</title>
+  <defs>
+    <!-- one gradient per face: tone set by its angle to the top-left light, all from one ramp -->
+    <linearGradient id="f1" x1="0" y1="0" x2="1" y2="0.8">
+      <stop offset="0" stop-color="#7965e3"/>
+      <stop offset="0.55" stop-color="#8d79f5"/>
+      <stop offset="1" stop-color="#ded6ff"/>
+    </linearGradient>
+    <linearGradient id="f2" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#5441be"/>
+      <stop offset="0.55" stop-color="#6753d4"/>
+      <stop offset="1" stop-color="#afa0fa"/>
+    </linearGradient>
+    <linearGradient id="f3" x1="0" y1="0" x2="1" y2="0.9">
+      <stop offset="0" stop-color="#614dce"/>
+      <stop offset="0.45" stop-color="#4938a8"/>
+      <stop offset="1" stop-color="#231a5a"/>
+    </linearGradient>
+    <linearGradient id="f4" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#130e30"/>
+      <stop offset="0.55" stop-color="#1c1548"/>
+      <stop offset="1" stop-color="#43339d"/>
+    </linearGradient>
+    <linearGradient id="f5" x1="0.1" y1="0" x2="0.95" y2="1">
+      <stop offset="0" stop-color="#15103a"/>
+      <stop offset="0.35" stop-color="#1d174c"/>
+      <stop offset="0.7" stop-color="#2a2362"/>
+      <stop offset="1" stop-color="#3d347e"/>
+    </linearGradient>
+    <linearGradient id="f6" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="#281e68"/>
+      <stop offset="0.6" stop-color="#151036"/>
+      <stop offset="1" stop-color="#32267b"/>
+    </linearGradient>
+    <linearGradient id="f7" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#302478"/>
+      <stop offset="0.6" stop-color="#19123f"/>
+      <stop offset="1" stop-color="#3a2c8b"/>
+    </linearGradient>
+    <linearGradient id="f8" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#413299"/>
+      <stop offset="0.55" stop-color="#513fb9"/>
+      <stop offset="1" stop-color="#8c78f4"/>
+    </linearGradient>
+    <linearGradient id="f9" x1="0" y1="0" x2="1" y2="0.75">
+      <stop offset="0" stop-color="#7965e3"/>
+      <stop offset="0.45" stop-color="#5d49ca"/>
+      <stop offset="1" stop-color="#32267b"/>
+    </linearGradient>
+
+    <!-- gloss: broad sheen + thin reflection streaks -->
+    <linearGradient id="sheen" x1="0" y1="0" x2="0.7" y2="0.8">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.5"/>
+      <stop offset="0.45" stop-color="#fff" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="bounce" x1="0" y1="1" x2="0.3" y2="0">
+      <stop offset="0" stop-color="#a5b4fc" stop-opacity="0.25"/>
+      <stop offset="0.35" stop-color="#a5b4fc" stop-opacity="0"/>
+    </linearGradient>
+
+    <clipPath id="rock">
+      <path d="M165.2,203.2 Q170,190 181.9,182.6 L238.1,147.4 Q250,140 263.5,143.6 L331.5,161.4 Q345,165 352.1,177.1 L387.9,237.9 Q395,250 391.4,263.5 L373.6,331.5 Q370,345 357,350.2 L283,379.8 Q270,385 256.1,383 L178.9,372 Q165,370 158.7,357.5 L136.3,312.5 Q130,300 134.8,286.8 Z"/>
+    </clipPath>
+  </defs>
+
+  <g transform="translate(256 256) scale(1.4) translate(-262 -262)" clip-path="url(#rock)">
+  <!-- faces -->
+  <polygon points="170,190 250,140 240,230" fill="url(#f1)"/>
+  <polygon points="250,140 345,165 310,260 240,230" fill="url(#f2)"/>
+  <polygon points="345,165 395,250 310,260" fill="url(#f3)"/>
+  <polygon points="395,250 370,345 310,260" fill="url(#f4)"/>
+  <polygon points="370,345 270,385 225,310 310,260" fill="url(#f5)"/>
+  <polygon points="270,385 165,370 225,310" fill="url(#f6)"/>
+  <polygon points="165,370 130,300 225,310" fill="url(#f7)"/>
+  <polygon points="130,300 170,190 240,230 225,310" fill="url(#f8)"/>
+  <polygon points="240,230 310,260 225,310" fill="url(#f9)"/>
+
+  <!-- glossy reflections, kept inside the rock -->
+  <g clip-path="url(#rock)">
+    <rect x="120" y="130" width="290" height="270" fill="url(#sheen)"/>
+    <rect x="120" y="130" width="290" height="270" fill="url(#bounce)"/>
+  </g>
+  <!-- curved reflections (crescents); concave ones dip into the face -->
+  <!-- reflections fill the lit (far-from-light) half of each concave face, split by a curve -->
+  <g fill="#fff" stroke="#fff" stroke-width="10" stroke-linejoin="round" opacity="0.55" style="mix-blend-mode:overlay">
+    <polygon points="213.3,199.8 216.3,197.1 220,193.7 223.5,190.2 227,186.6 230.4,183 232.4,180.8 229.3,208.9"/>
+    <polygon points="152.3,289.3 152.3,289.3 157.2,287.1 161.9,284.8 166.5,282.3 171,279.7 175.3,276.9 179.5,274 183.5,271 187.4,267.8 191.2,264.5 194.8,261 198.2,257.4 201.6,253.7 204.8,249.8 207.8,245.8 210.7,241.6 213.4,237.3 216,232.8 216.7,231.6 225.5,236.7 214.4,295.8"/>
+    <polygon points="261.2,224.9 262.3,224.3 266.5,221.5 270.7,218.6 274.7,215.5 278.7,212.4 282.5,209.1 286.2,205.8 289.8,202.3 293.3,198.7 296.6,195 299.9,191.2 303,187.2 306.1,183.2 309,179 311.8,174.8 314.4,170.4 327.9,173.9 302.5,242.7"/>
+    <polygon points="352.4,297.5 354.7,295.5 358.3,292 361.9,288.5 365.4,285 368.8,281.3 372.1,277.6 375.2,274 364.5,314.7"/>
+    <polygon points="264.9,351.3 268.7,349.4 273.2,346.9 277.6,344.2 281.9,341.4 286,338.4 289.9,335.3 293.7,332 297.3,328.5 300.7,324.9 304,321.2 307.2,317.2 310.2,313.1 313,308.9 315.7,304.5 318.2,299.9 319.9,296.5 349.9,339 275.5,368.8"/>
+  </g>
+  </g>
+</svg>

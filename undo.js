@@ -1,0 +1,142 @@
+// %u: undo the invoking mod's last action in this server (again for the one before, and so on).
+// %u <user>: undo the newest action on that user, whoever did it; with none, lift their current timeout or ban.
+// Kicks and purges can't be undone: %u says so and drops them from the history.
+import { PermissionFlags } from '@fluxerjs/core';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { COMMANDS, NOTE_FILE, WARN_FILE, unlogAction } from './bot.js';
+import { isPaused, pauseCommand } from './pause.js';
+import { undoSlowmode } from './slowmode.js';
+import { removeViolation } from './violations.js';
+
+// Saved to a file so %u works after a restart: { "guild:mod": [{ action, target, tag, at, auto, channel, paused }] }, up to MAX per mod.
+export const UNDO_FILE = process.env.ONYX_UNDO_FILE ?? new URL('./undo.json', import.meta.url);
+const load = () => { try { return JSON.parse(readFileSync(UNDO_FILE, 'utf8')); } catch { return {}; } };
+const save = (h) => writeFileSync(UNDO_FILE, JSON.stringify(h, null, 2));
+const MAX = 50;
+const UNDOABLE = ['n', 'w', 't', 'b', 'ub', 'ra', 'rr'];
+const MARKS = ['u', 'dw', 'dn']; // recorded only so an edited command knows it can't be redone; %u skips them
+
+/** Remember an action for %u. */
+export function record(guildId, modId, rec) {
+  const h = load(), key = `${guildId}:${modId}`;
+  const n = Math.max(0, ...Object.values(h).flat().map((r) => r.n ?? 0)) + 1; // order across mods (`at` can tie within a ms)
+  h[key] = [...(h[key] ?? []), { ...rec, n }].slice(-MAX);
+  save(h);
+}
+
+/**
+ * %u: undo your own last action. %u <user>: undo the newest note, warn, timeout, ban or unban on that user, by any mod.
+ * Returns { text } or { error }.
+ */
+export async function undoCommand(message, mod, opts, targetId) {
+  const guild = message.guild, h = load();
+  let key = `${guild.id}:${mod.id}`, i = h[key]?.findLastIndex((r) => !MARKS.includes(r.action)) ?? -1;
+  if (targetId) {
+    i = -1;
+    for (const [k, list] of Object.entries(h)) {
+      if (!k.startsWith(`${guild.id}:`)) continue;
+      list.forEach((r, j) => { if (r.target === targetId && UNDOABLE.includes(r.action) && (i < 0 || r.n > h[key][i].n)) [key, i] = [k, j]; });
+    }
+    if (i < 0) return liftPunishment(guild, mod, targetId, `${message.author.username}: undo`);
+  } else if (i < 0) return { error: '❌ Nothing to undo.' };
+  const rec = h[key][i], by = key.slice(guild.id.length + 1);
+  if (!mod.permissions.has(PermissionFlags[COMMANDS[rec.action].perm])) return { error: "❌ You don't have the permission to undo that." };
+  h[key].splice(i, 1);
+  if (!h[key].length) delete h[key];
+  save(h);
+  return undoRecord(guild, rec, by, `${message.author.username}: undo`, opts);
+}
+
+/**
+ * Edited command message: undo everything it did (newest first) and forget it. Returns false, undoing nothing,
+ * if any of it can't be undone (a kick or purge), so the edit shouldn't be acted on.
+ */
+export async function undoMessage(guild, msgId, author, opts) {
+  const h = load(), key = `${guild.id}:${author.id}`;
+  const recs = (h[key] ?? []).filter((r) => r.msg === msgId);
+  if (recs.some((r) => !UNDOABLE.includes(r.action) && !['c', 'c!', 's', 's!'].includes(r.action))) return false;
+  if (!recs.length) return true;
+  h[key] = h[key].filter((r) => r.msg !== msgId);
+  if (!h[key].length) delete h[key];
+  save(h);
+  for (const r of recs.reverse()) await undoRecord(guild, r, author.id, `${author.username}: edited the command`, opts).catch((e) => console.error(e));
+  return true;
+}
+
+async function undoRecord(guild, rec, by, why, opts) {
+  if (rec.violation && rec.action !== 'k') removeViolation(rec.violation); // a kick stays, so its violation does too
+  const who = `**${rec.tag}**`;
+  switch (rec.action) {
+    case 'n': {
+      const notes = (() => { try { return JSON.parse(readFileSync(NOTE_FILE, 'utf8')); } catch { return {}; } })();
+      const key = `${guild.id}:${rec.target}`, i = (notes[key] ?? []).findIndex((n) => n.at === rec.at && n.by === by);
+      if (i >= 0) { notes[key].splice(i, 1); if (!notes[key].length) delete notes[key]; writeFileSync(NOTE_FILE, JSON.stringify(notes, null, 2)); }
+      return { text: `↩️ ${i >= 0 ? 'Removed' : 'Already removed:'} the note on ${who}.` };
+    }
+    case 'w': {
+      const warns = (() => { try { return JSON.parse(readFileSync(WARN_FILE, 'utf8')); } catch { return {}; } })();
+      const key = `${guild.id}:${rec.target}`;
+      const i = (warns[key] ?? []).findIndex((w) => w.at === rec.at && w.by === by);
+      if (i >= 0) {
+        warns[key].splice(i, 1);
+        if (!warns[key].length) delete warns[key];
+        writeFileSync(WARN_FILE, JSON.stringify(warns, null, 2));
+      }
+      let extra = '';
+      if (rec.auto === 'timeout') extra = await unTimeout(guild, rec.target, why).then(() => ' and lifted the automatic timeout', () => " (couldn't lift the automatic timeout)");
+      if (rec.auto === 'ban') extra = await guild.unban(rec.target, why).then(() => ' and lifted the automatic ban', () => " (couldn't lift the automatic ban)");
+      if (rec.auto === 'kick') extra = ' (the automatic kick can\'t be undone)';
+      else if (rec.autoAt) unlogAction(guild.id, rec.target, rec.autoAt);
+      return { text: `↩️ ${i >= 0 ? 'Removed' : 'Already removed:'} the warning for ${who}${extra}.` };
+    }
+    case 't':
+      await unTimeout(guild, rec.target, why);
+      unlogAction(guild.id, rec.target, rec.at);
+      return { text: `↩️ Lifted the timeout on ${who}.` };
+    case 'b':
+      await guild.unban(rec.target, why);
+      unlogAction(guild.id, rec.target, rec.at);
+      return { text: `↩️ Unbanned ${who}.` };
+    case 'ub':
+      await guild.ban(rec.target, { reason: why });
+      unlogAction(guild.id, rec.target, rec.at);
+      return { text: `↩️ Banned ${who} again.` };
+    case 'ra':
+    case 'rr': {
+      const m = await guild.members.resolve(rec.target);
+      await (rec.action === 'ra' ? m.roles.remove(rec.role) : m.roles.add(rec.role));
+      return { text: `↩️ ${rec.action === 'ra' ? 'Took' : 'Gave'} **${rec.roleName}** ${rec.action === 'ra' ? 'from' : 'back to'} ${who}.` };
+    }
+    case 'c':
+    case 'c!': {
+      // Only flip it back if nobody changed it since.
+      const now = rec.action === 'c' ? isPaused(rec.channel) : isPaused(null, guild.id);
+      if (now !== rec.paused) return { text: '↩️ Nothing to undo: the pause was already changed since.' };
+      const r = await pauseCommand({ guild, channelId: rec.channel }, rec.action, opts);
+      return r.error ? r : { text: `↩️ ${r.text}` };
+    }
+    case 's':
+    case 's!':
+      return { text: await undoSlowmode(guild, rec) };
+    default: // k, p, p! (purge)
+      return { error: `❌ Your last action (${rec.action === 'k' ? `kicking ${who}` : 'a purge'}) can't be undone. Run it again to undo the one before.` };
+  }
+}
+
+const unTimeout = async (guild, id, why) => (await guild.members.resolve(id)).timeout(null, why);
+
+/** %u <user> with nothing recorded: lift their current timeout or ban instead (e.g. one given by hand or by AutoMod). */
+async function liftPunishment(guild, mod, id, why) {
+  const nothing = { error: `❌ Nothing to undo for <@${id}>: the bot has no action on them, and they aren't timed out or banned.` };
+  const member = await guild.members.resolve(id).catch(() => null);
+  if (member) {
+    if (!(member.communicationDisabledUntil > new Date())) return nothing;
+    if (!mod.permissions.has(PermissionFlags.ModerateMembers)) return { error: "❌ You don't have the permission to undo that." };
+    await member.timeout(null, why);
+    return { text: `↩️ Lifted the timeout on **${member.user.username}**.` };
+  }
+  if (!mod.permissions.has(PermissionFlags.BanMembers)) return nothing; // can't even look at the bans
+  if (!(await guild.fetchBans()).some((b) => b.user.id === id)) return nothing;
+  await guild.unban(id, why);
+  return { text: `↩️ Unbanned **${id}**.` };
+}

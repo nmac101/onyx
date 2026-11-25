@@ -1,0 +1,25 @@
+# Secrets and live data (only on the server; see AGENTS.md)
+config.json
+warnings.json
+commands.json
+voice.json
+tickets.json
+automod.json
+paused.json
+violations.json
+notes.json
+insights.json
+actions.json
+lastseen.json
+notifications.json
+reposcan.json
+undo.json
+usernames.json
+scripts.json
+*.bak
+*.bak-*
+node_modules/
+
+# Contain the server's address
+deploy.sh
+AGENTS.md
