@@ -1,18 +1,16 @@
 // Join to Create: joining a hub voice channel creates a personal voice channel, private to its creator until they
 // first join it (then it gets the hub's permissions). It's deleted when the creator leaves (disconnecting anyone
 // else) or when it's empty.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readJson, writeJson } from './store.js';
 import { Routes } from '@fluxerjs/core';
 
 // Temp channels, kept across restarts so leftovers still get cleaned up: { channelId: { owner, guild, hub, private } }.
 export const VOICE_FILE = process.env.ONYX_VOICE_FILE ?? new URL('./voice.json', import.meta.url);
 const temp = new Map((() => {
-  try {
-    const d = JSON.parse(readFileSync(VOICE_FILE, 'utf8'));
-    return Array.isArray(d) ? d.map((id) => [id, {}]) : Object.entries(d); // array: older format, just IDs
-  } catch { return []; }
+  const d = readJson(VOICE_FILE);
+  return Array.isArray(d) ? d.map((id) => [id, {}]) : Object.entries(d); // array: older format, just IDs
 })());
-const save = () => writeFileSync(VOICE_FILE, JSON.stringify(Object.fromEntries(temp)));
+const save = () => writeJson(VOICE_FILE, Object.fromEntries(temp));
 
 export const PENDING_MS = 120e3;
 const VIEW_CONNECT = (1n << 10n) | (1n << 20n); // ViewChannel | Connect

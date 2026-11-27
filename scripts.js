@@ -1,10 +1,10 @@
 // Custom scripts: Lua 5.4 (wasmoon) run as commands, with one Lua function per bot command (see LUA in bot.js).
 import { LuaFactory } from 'wasmoon';
-import { readFileSync } from 'node:fs';
+import { readJson } from './store.js';
 
 // Per community: { guildId: { name: luaCode } }.
 export const SCRIPT_FILE = process.env.ONYX_SCRIPT_FILE ?? new URL('./scripts.json', import.meta.url);
-export const customScripts = (guildId) => { try { return JSON.parse(readFileSync(SCRIPT_FILE, 'utf8'))[guildId] ?? {}; } catch { return {}; } };
+export const customScripts = (guildId) => readJson(SCRIPT_FILE)[guildId] ?? {};
 
 export const SCRIPT_TIMEOUT_MS = Number(process.env.ONYX_SCRIPT_TIMEOUT_MS ?? 30e3);
 const MEMORY_MAX = 16 * 1024 * 1024;

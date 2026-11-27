@@ -2,7 +2,7 @@
 // %u <user>: undo the newest action on that user, whoever did it; with none, lift their current timeout or ban.
 // Kicks and purges can't be undone: %u says so and drops them from the history.
 import { PermissionFlags } from '@fluxerjs/core';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readJson, writeJson } from './store.js';
 import { COMMANDS, NOTE_FILE, WARN_FILE, unlogAction } from './bot.js';
 import { isPaused, pauseCommand } from './pause.js';
 import { undoSlowmode } from './slowmode.js';
@@ -10,10 +10,11 @@ import { removeViolation } from './violations.js';
 
 // Saved to a file so %u works after a restart: { "guild:mod": [{ action, target, tag, at, auto, channel, paused }] }, up to MAX per mod.
 export const UNDO_FILE = process.env.ONYX_UNDO_FILE ?? new URL('./undo.json', import.meta.url);
-const load = () => { try { return JSON.parse(readFileSync(UNDO_FILE, 'utf8')); } catch { return {}; } };
-const save = (h) => writeFileSync(UNDO_FILE, JSON.stringify(h, null, 2));
+const OLD_NAMES = { c: 'pause', 'c!': 'pause!' }; // records saved before %c became %close
+const load = () => { const h = readJson(UNDO_FILE); for (const r of Object.values(h).flat()) r.action = OLD_NAMES[r.action] ?? r.action; return h; };
+const save = (h) => writeJson(UNDO_FILE, h, 2);
 const MAX = 50;
-const UNDOABLE = ['n', 'w', 't', 'b', 'ub', 'ra', 'rr'];
+const UNDOABLE = ['n', 'w', 't', 'b', 'ub', 'ra', 'rr', 'rn'];
 const MARKS = ['u', 'dw', 'dn']; // recorded only so an edited command knows it can't be redone; %u skips them
 
 /** Remember an action for %u. */
@@ -54,7 +55,7 @@ export async function undoCommand(message, mod, opts, targetId) {
 export async function undoMessage(guild, msgId, author, opts) {
   const h = load(), key = `${guild.id}:${author.id}`;
   const recs = (h[key] ?? []).filter((r) => r.msg === msgId);
-  if (recs.some((r) => !UNDOABLE.includes(r.action) && !['c', 'c!', 's', 's!'].includes(r.action))) return false;
+  if (recs.some((r) => !UNDOABLE.includes(r.action) && !['pause', 'pause!', 's', 's!'].includes(r.action))) return false;
   if (!recs.length) return true;
   h[key] = h[key].filter((r) => r.msg !== msgId);
   if (!h[key].length) delete h[key];
@@ -68,19 +69,19 @@ async function undoRecord(guild, rec, by, why, opts) {
   const who = `**${rec.tag}**`;
   switch (rec.action) {
     case 'n': {
-      const notes = (() => { try { return JSON.parse(readFileSync(NOTE_FILE, 'utf8')); } catch { return {}; } })();
+      const notes = readJson(NOTE_FILE);
       const key = `${guild.id}:${rec.target}`, i = (notes[key] ?? []).findIndex((n) => n.at === rec.at && n.by === by);
-      if (i >= 0) { notes[key].splice(i, 1); if (!notes[key].length) delete notes[key]; writeFileSync(NOTE_FILE, JSON.stringify(notes, null, 2)); }
+      if (i >= 0) { notes[key].splice(i, 1); if (!notes[key].length) delete notes[key]; writeJson(NOTE_FILE, notes, 2); }
       return { text: `↩️ ${i >= 0 ? 'Removed' : 'Already removed:'} the note on ${who}.` };
     }
     case 'w': {
-      const warns = (() => { try { return JSON.parse(readFileSync(WARN_FILE, 'utf8')); } catch { return {}; } })();
+      const warns = readJson(WARN_FILE);
       const key = `${guild.id}:${rec.target}`;
       const i = (warns[key] ?? []).findIndex((w) => w.at === rec.at && w.by === by);
       if (i >= 0) {
         warns[key].splice(i, 1);
         if (!warns[key].length) delete warns[key];
-        writeFileSync(WARN_FILE, JSON.stringify(warns, null, 2));
+        writeJson(WARN_FILE, warns, 2);
       }
       let extra = '';
       if (rec.auto === 'timeout') extra = await unTimeout(guild, rec.target, why).then(() => ' and lifted the automatic timeout', () => " (couldn't lift the automatic timeout)");
@@ -104,13 +105,16 @@ async function undoRecord(guild, rec, by, why, opts) {
     case 'ra':
     case 'rr': {
       const m = await guild.members.resolve(rec.target);
-      await (rec.action === 'ra' ? m.roles.remove(rec.role) : m.roles.add(rec.role));
+      for (const id of rec.roles ?? [rec.role]) await (rec.action === 'ra' ? m.roles.remove(id) : m.roles.add(id)); // `role`: one, from before several
       return { text: `↩️ ${rec.action === 'ra' ? 'Took' : 'Gave'} **${rec.roleName}** ${rec.action === 'ra' ? 'from' : 'back to'} ${who}.` };
     }
-    case 'c':
-    case 'c!': {
+    case 'rn':
+      await (await guild.members.resolve(rec.target)).edit({ nick: rec.old, reason: why });
+      return { text: rec.old ? `↩️ Renamed ${who} back to **${rec.old}**.` : `↩️ Removed the nickname of ${who} again.` };
+    case 'pause':
+    case 'pause!': {
       // Only flip it back if nobody changed it since.
-      const now = rec.action === 'c' ? isPaused(rec.channel) : isPaused(null, guild.id);
+      const now = rec.action === 'pause' ? isPaused(rec.channel) : isPaused(null, guild.id);
       if (now !== rec.paused) return { text: '↩️ Nothing to undo: the pause was already changed since.' };
       const r = await pauseCommand({ guild, channelId: rec.channel }, rec.action, opts);
       return r.error ? r : { text: `↩️ ${r.text}` };

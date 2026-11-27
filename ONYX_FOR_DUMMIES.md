@@ -64,8 +64,8 @@ You can point at someone in **3 ways**: `@user`, their **ID number**, or by **re
 |---|---|
 | `%p 20` | Deletes the last **20** messages here. 🧽 |
 | `%p 20 @user` | Deletes only **that person's** messages. |
-| `%c` | **Pause** this channel. Normal members can't talk. Type it again to un-pause. ⏸️ |
-| `%c!` | Pause **every** channel. Type it again to un-pause them all. 🛑 |
+| `%pause` | **Pause** this channel. Normal members can't talk. Type it again to un-pause. ⏸️ |
+| `%pause! confirm` | Pause **every** channel. Type it again to un-pause them all. 🛑 |
 | `%s 10s` | **Slowmode**: people must wait 10 seconds between messages here. Add a `#channel` to do another channel; `%s off` stops it. 🐢 |
 | `%s! 30s` | Slowmode in **every** channel everyone can see (`%s! off` to stop). |
 | `%u` | **Oops button.** Undoes your last action. Press again for the one before. ↩️ |
@@ -75,7 +75,7 @@ You can point at someone in **3 ways**: `@user`, their **ID number**, or by **re
 | `%n @user note` | A **secret note** about someone. Only mods can see it. The person is never told. 🤫 |
 | `%l @user` | Shows someone's **history**: warnings and notes. 📜 |
 | `%help` | Shows every command. ❓ |
-| 🎫 / `%close` | Click 🎫 on a ticket panel to open a **support ticket** (anyone can, even with no role; send a panel from the website: Settings › Tickets). `%close` inside it closes it. Staff with Manage Channels can also type `%open`. |
+| 🎫 / `%close` (or `%c`) | Click 🎫 on a ticket panel to open a **support ticket** (anyone can, even with no role; send a panel from the website: Settings › Tickets). `%close` inside it closes it; add a reason (`%c noted, thank you`) and the person who opened it gets it by DM. Staff with Manage Channels can also type `%open`. |
 
 > 🔗 Do several at once: `%w @user spam && %t @user 1h spam` (`&&` = only if the first worked, `||` = only if it failed, `;` or `&` = always).
 >
@@ -96,9 +96,9 @@ You can point at someone in **3 ways**: `@user`, their **ID number**, or by **re
 2. Clean up with `%p 20 @user`
 
 ### 🌪️ Lots of bad people join at once (a raid)
-1. Type `%c!` to pause **everything**
+1. Type `%pause! confirm` to pause **everything**
 2. Use `%a` on each bad person
-3. Type `%c!` again to open things back up
+3. Type `%pause! confirm` again to open things back up
 
 ### 😬 I punished the wrong person
 - Type `%u`. Done!

@@ -23,3 +23,5 @@ node_modules/
 # Contain the server's address
 deploy.sh
 AGENTS.md
+*.tmp
+*.corrupt-*

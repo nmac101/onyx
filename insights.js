@@ -1,10 +1,10 @@
 // Community insights for the dashboard: per server and day, joins, leaves, messages (per channel) and active members.
 // { guildId: { "YYYY-MM-DD": { joins, leaves, messages, channels: { id: n }, active: [userIds] } } }, kept 90 days.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readJson, writeJson } from './store.js';
 
 export const INSIGHT_FILE = process.env.ONYX_INSIGHT_FILE ?? new URL('./insights.json', import.meta.url);
 const KEEP_DAYS = 90;
-let data = (() => { try { return JSON.parse(readFileSync(INSIGHT_FILE, 'utf8')); } catch { return {}; } })();
+let data = readJson(INSIGHT_FILE);
 let dirty = false;
 
 const dayKey = (t = Date.now()) => new Date(t).toISOString().slice(0, 10); // UTC day
@@ -28,7 +28,7 @@ export function flush() {
   if (!dirty) return;
   const oldest = dayKey(Date.now() - KEEP_DAYS * 86400e3);
   for (const g of Object.values(data)) for (const d of Object.keys(g)) if (d < oldest) delete g[d];
-  writeFileSync(INSIGHT_FILE, JSON.stringify(data));
+  writeJson(INSIGHT_FILE, data);
   dirty = false;
 }
 // shortcut: saved once a minute, so up to a minute of counts is lost on a restart; save on SIGTERM if that matters.

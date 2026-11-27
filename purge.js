@@ -84,7 +84,7 @@ export async function purgeCommand(message, name, args, replied, PREFIX, { purge
 
   const guild = message.guild;
   const channels = where === 'all'
-    ? [...guild.channels.values()].filter((c) => c.isTextBased() && visibleTo(guild, c, purgeRole?.trim()))
+    ? [...guild.channels.values()].filter((c) => c.isTextBased() && visibleTo(guild, c, purgeRole?.trim(), PermissionFlags.ViewChannel | PermissionFlags.SendMessages)) // read-only channels are kept
     : [guild.channels.get(where ?? message.channelId)].filter(Boolean);
   if (!channels.length) return { error: where === 'all' ? '❌ No channels match.' : "❌ I can't find that channel." };
   if (wipe && where === 'all' && !confirm) {

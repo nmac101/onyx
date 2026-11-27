@@ -1,7 +1,7 @@
 // Notifications for the web UI: possible ban evasion, impersonation of staff, returning members with a history, raids.
 // Per community: { guildId: [{ type, user, other, text, at, read }] }, newest last, up to KEEP.
 import { PermissionFlags } from '@fluxerjs/core';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readJson as loadJson, writeJson } from './store.js';
 import { ACTION_FILE, WARN_FILE } from './bot.js';
 import { visibleTo } from './purge.js';
 
@@ -9,10 +9,9 @@ export const NOTIFY_FILE = process.env.ONYX_NOTIFY_FILE ?? new URL('./notificati
 const KEEP = 500;
 const RAID_JOINS = 10, RAID_MS = 60e3, RAID_QUIET = 10 * 60e3; // 10 joins in a minute; then quiet for 10 minutes
 const REACT_MSGS = 10, REACT_MS = 60e3; // reactions on 10 different messages in a minute; then quiet for RAID_QUIET
-const loadJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return {}; } };
 
 export const loadNotifications = (guildId) => loadJson(NOTIFY_FILE)[guildId] ?? [];
-export const saveNotifications = (guildId, list) => writeFileSync(NOTIFY_FILE, JSON.stringify({ ...loadJson(NOTIFY_FILE), [guildId]: list.slice(-KEEP) }, null, 2));
+export const saveNotifications = (guildId, list) => writeJson(NOTIFY_FILE, { ...loadJson(NOTIFY_FILE), [guildId]: list.slice(-KEEP) }, 2);
 export function notify(guildId, n) {
   saveNotifications(guildId, [...loadNotifications(guildId), { ...n, at: new Date().toISOString(), read: false }]);
 }
@@ -83,7 +82,10 @@ export function checkMember(member, joined) {
     if (pair) { notify(gid, { type: 'ban_evasion', user: member.id, other: user, text: `Name "${pair[0]}" looks like "${pair[1]}", the name of a banned user.` }); break; }
   }
   if (!joined) return;
-  const mineActs = actions[`${gid}:${member.id}`] ?? [], warns = (loadJson(WARN_FILE)[`${gid}:${member.id}`] ?? []).length;
+  // Timeouts and kicks Onyx gave by itself don't count: AutoMod's short timeouts, and name-rule kicks that ask them to
+  // come back with a better name. Bans and warnings always do, and so does anything a moderator did.
+  const bot = member.client?.user?.id ?? guild.members?.me?.id;
+  const mineActs = (actions[`${gid}:${member.id}`] ?? []).filter((a) => a.action === 'b' || !bot || a.by !== bot), warns = (loadJson(WARN_FILE)[`${gid}:${member.id}`] ?? []).length;
   const n = (a) => mineActs.filter((x) => x.action === a).length;
   if (warns || n('t') || n('k') || n('b')) {
     notify(gid, { type: 'returning', user: member.id, text: `Joined again. Before: ${warns} warning(s), ${n('t')} timeout(s), ${n('k')} kick(s), ${n('b')} ban(s).` });

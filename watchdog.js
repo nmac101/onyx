@@ -42,7 +42,9 @@ async function strip(guild, userId, why, client, opts) {
   const done = !member ? "They're no longer in the server, so I couldn't remove their roles"
     : !ok ? `I couldn't remove their roles (${names(removable)}): check my permissions`
     : removable.length ? `I removed their roles: ${names(removable)}. If this was legitimate, give them back with %ra` : 'They had no moderation roles I could remove';
-  const text = `🚨 **Anti-nuke:** <@${userId}> ${why}. ${done}.${stuck.length ? ` Roles above mine I can't touch: ${names(stuck)}.` : ''} Check the audit log. <@${guild.ownerId}>`;
-  if (opts.nukeAlert) await client.channels.send(opts.nukeAlert, text).catch((e) => console.error(`watchdog alert: ${e.message}`));
+  const text = `🚨 **Anti-nuke:** <@${userId}> ${why}. ${done}.${stuck.length ? ` Roles above mine I can't touch: ${names(stuck)}.` : ''} Check the audit log.`;
+  // The alert mentions the role picked in Settings (`nukePing`), else the owner; nobody else, whatever the names in it.
+  const ping = opts.nukePing ? { content: `<@&${opts.nukePing}> ${text}`, allowedMentions: { roles: [opts.nukePing] } } : { content: `${text} <@${guild.ownerId}>`, allowedMentions: { users: [guild.ownerId] } };
+  if (opts.nukeAlert) await client.channels.send(opts.nukeAlert, ping).catch((e) => console.error(`watchdog alert: ${e.message}`));
   else await guild.members.resolve(guild.ownerId).then((o) => o.user.createDM()).then((c) => c.send(text)).catch((e) => console.error(`watchdog DM: ${e.message}`));
 }

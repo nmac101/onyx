@@ -1,11 +1,11 @@
 // Per-user violation history of escalating aliases: { "guild:user:alias": [ISO time | { at, keep: true }] }.
 // A violation punished with a kick or ban locks in the ones still counting ({ keep }): they never expire, so a
 // kicked user who rejoins continues from there (e.g. "warn; kick; ban; expires 30m": 2 in 30m = kick, then ban).
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readJson, writeJson } from './store.js';
 
 export const VIOLATION_FILE = process.env.ONYX_VIOLATION_FILE ?? new URL('./violations.json', import.meta.url);
-const load = () => { try { return JSON.parse(readFileSync(VIOLATION_FILE, 'utf8')); } catch { return {}; } };
-const save = (v) => writeFileSync(VIOLATION_FILE, JSON.stringify(v, null, 2));
+const load = () => readJson(VIOLATION_FILE);
+const save = (v) => writeJson(VIOLATION_FILE, v, 2);
 const atOf = (e) => (typeof e === 'string' ? e : e.at);
 const counts = (e, since) => typeof e !== 'string' || Date.parse(e) >= since;
 

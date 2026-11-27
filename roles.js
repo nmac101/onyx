@@ -1,5 +1,6 @@
-// %r: role info, a member's roles, or every role. %ra / %rr: give or take a role.
+// %r: role info, a member's roles, or every role. %ra / %rr: give or take one or more roles.
 import { PermissionFlags, parseUserMention } from '@fluxerjs/core';
+import { noteRoles } from './roleadds.js';
 
 const topPos = (m) => (m.guild.ownerId === m.id ? Infinity : Math.max(0, ...m.roles.cache.map((r) => r.position)));
 const byPos = (a, b) => b.position - a.position;
@@ -11,6 +12,33 @@ export function findRole(guild, text) {
   const starts = roles.filter((r) => r.name?.toLowerCase().startsWith(t));
   return roles.find((r) => r.id === id) ?? roles.find((r) => r.name?.toLowerCase() === t) ?? (starts.length === 1 ? starts[0] : null);
 }
+
+/**
+ * Role grants (Settings › Moderation): one per line, "<giver role>: <role>, <role>…", by name, ID or @mention. Members
+ * with the giver role may %ra / %rr those roles without Manage Roles. Returns { grants: Map(giverId -> Set(roleId)), errors }.
+ * `guild`: anything with `id` and `roles` (a Map), so the web UI can check a save against its role list.
+ */
+export function parseGrants(guild, text) {
+  const grants = new Map(), errors = [];
+  for (const line of String(text ?? '').split('\n').map((l) => l.trim()).filter(Boolean)) {
+    const m = line.match(/^(.+?)\s*[:=]\s*(.+)$/);
+    if (!m) { errors.push(`"${line}": write the giver role, a colon, then the roles it may give`); continue; }
+    const giver = findRole(guild, m[1].trim());
+    if (!giver) { errors.push(`"${line}": no role matches "${m[1].trim()}"`); continue; }
+    for (const t of m[2].split(',').map((x) => x.trim()).filter(Boolean)) {
+      const r = findRole(guild, t);
+      if (r) (grants.get(giver.id) ?? grants.set(giver.id, new Set()).get(giver.id)).add(r.id);
+      else errors.push(`"${line}": no role matches "${t}"`);
+    }
+  }
+  return { grants, errors };
+}
+/** The roles `member` may give and take through role grants (any of their roles counts). */
+export const grantable = (guild, member, text) => {
+  const { grants } = parseGrants(guild, text), out = new Set();
+  for (const id of member?.roles?.roleIds ?? []) for (const r of grants.get(id) ?? []) out.add(r);
+  return out;
+};
 
 function roleInfo(role) {
   const bits = BigInt(role.permissions?.bitfield ?? 0);
@@ -25,7 +53,7 @@ function roleInfo(role) {
  * %r [user | role], %ra <user> <role>, %rr <user> <role>. Returns { text } (to post), { error }, and for a change
  * `rec` (for %u).
  */
-export async function roleCommand(message, name, args, replied, mod, PREFIX) {
+export async function roleCommand(message, name, args, replied, mod, PREFIX, opts = {}) {
   const guild = message.guild;
   let targetId = parseUserMention(args[0] ?? '');
   if (targetId) args = args.slice(1);
@@ -51,16 +79,29 @@ export async function roleCommand(message, name, args, replied, mod, PREFIX) {
   }
 
   if (!roleText) return { error: usage };
-  const role = findRole(guild, roleText);
-  if (!role) return { error: `❌ No role matches \`${roleText.slice(0, 100)}\` (use its exact name or ID if several start with it).` };
-  if (role.position >= topPos(mod)) return { error: `❌ **${role.name}** is equal to or above your highest role.` };
-  if (role.position >= topPos(await guild.members.fetchMe())) return { error: `❌ I can't manage **${role.name}**: it's equal to or above my highest role.` };
-  const has = target.roles.roleIds.includes(role.id);
-  if (name === 'ra' && has) return { error: `❌ **${tag}** already has **${role.name}**.` };
-  if (name === 'rr' && !has) return { error: `❌ **${tag}** doesn't have **${role.name}**.` };
-  await (name === 'ra' ? target.roles.add(role.id) : target.roles.remove(role.id));
+  // Several roles: separated by commas ("Verified, embed perms"), or role mentions / IDs separated by spaces.
+  const parts = roleText.split(',').map((p) => p.trim()).filter(Boolean)
+    .flatMap((p) => (/^(<@&\d+>|\d{15,})(\s+(<@&\d+>|\d{15,}))+$/.test(p) ? p.split(/\s+/) : [p]));
+  const myTop = topPos(await guild.members.fetchMe()), modTop = topPos(mod), errors = [], roles = [];
+  // Without Manage Roles: only the roles a role grant allows (and then their own role's height doesn't matter).
+  const granted = mod.permissions.has(PermissionFlags.ManageRoles) ? null : grantable(guild, mod, opts.roleGrants);
+  for (const p of parts) {
+    const role = findRole(guild, p);
+    if (!role) errors.push(`No role matches \`${p.slice(0, 100)}\` (use its exact name or ID if several start with it).`);
+    else if (granted && !granted.has(role.id)) errors.push(`You can't ${name === 'ra' ? 'give' : 'take'} **${role.name}**: you don't have Manage Roles, and no role grant lets you.`);
+    else if (!granted && role.position >= modTop) errors.push(`**${role.name}** is equal to or above your highest role.`);
+    else if (role.position >= myTop) errors.push(`I can't manage **${role.name}**: it's equal to or above my highest role.`);
+    else if (name === 'ra' && target.roles.roleIds.includes(role.id)) errors.push(`**${tag}** already has **${role.name}**.`);
+    else if (name === 'rr' && !target.roles.roleIds.includes(role.id)) errors.push(`**${tag}** doesn't have **${role.name}**.`);
+    else if (!roles.some((r) => r.id === role.id)) roles.push(role);
+  }
+  const failed = errors.map((e) => `❌ ${e}`).join('\n');
+  if (!roles.length) return { error: failed };
+  for (const role of roles) await (name === 'ra' ? target.roles.add(role.id) : target.roles.remove(role.id));
+  if (name === 'ra') noteRoles(guild.id, targetId, roles.map((r) => r.id), mod.id); // for %l: who gave it
+  const list = roles.map((r) => `**${r.name}**`).join(', ');
   return {
-    text: name === 'ra' ? `✅ Gave **${role.name}** to **${tag}**.` : `➖ Took **${role.name}** from **${tag}**.`,
-    rec: { action: name, target: targetId, tag, role: role.id, roleName: role.name },
+    text: `${name === 'ra' ? `✅ Gave ${list} to **${tag}**.` : `➖ Took ${list} from **${tag}**.`}${failed ? `\n${failed}` : ''}`.slice(0, 2000),
+    rec: { action: name, target: targetId, tag, roles: roles.map((r) => r.id), roleName: roles.map((r) => r.name).join(', ') },
   };
 }
