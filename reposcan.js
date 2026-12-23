@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import { readJson, writeJson } from './store.js';
-import { logAction, nickFrom, parseActionAliases, parseDuration, PURGE_MS, resolveAlias, warnMember } from './bot.js';
+import { banOptions, logAction, nickFrom, parseActionAliases, parseDuration, resolveAlias, warnMember } from './bot.js';
 import { namesOf } from './notify.js';
 import { addViolation } from './violations.js';
 
@@ -589,9 +589,9 @@ async function punish({ action, dur, nick }, { guild, member, client, reason, dm
     return ok;
   }
   const ban = action === 'b', names = namesOf(member); // before: the library forgets a kicked/banned user
-  await dm(`${ban ? '🔨 You were banned from' : '👢 You were kicked from'} **${guild.name}**: ${reason}.`); // first, while we share a server
-  const ok = await (ban ? guild.ban(member.id, { reason: `Malguard: ${reason}`.slice(0, 500), deleteMessageSeconds: PURGE_MS / 1000 }) : member.kick(`Malguard: ${reason}`.slice(0, 500))).then(() => true, () => false);
-  if (ok) logAction(guild.id, member.id, { action, reason, by, names, via });
+  await dm(`${ban ? '🔨 You were banned from' : '👢 You were kicked from'} **${guild.name}**${ban && dur ? ` for ${dur}` : ''}: ${reason}.`); // first, while we share a server
+  const ok = await (ban ? guild.ban(member.id, banOptions(`Malguard: ${reason}`.slice(0, 500), dur)) : member.kick(`Malguard: ${reason}`.slice(0, 500))).then(() => true, () => false);
+  if (ok) logAction(guild.id, member.id, { action, dur: dur ?? undefined, reason, by, names, via });
   return ok;
 }
 
@@ -653,7 +653,7 @@ export async function checkRepos(message, opts = {}) {
       const ok = await punish(al, { guild, member, client, reason, dm, opts });
       if (ok && al.violation) addViolation(al.violation.key, al.violation.at, al.violation.expires, al.action === 'k' || al.action === 'b'); // counts towards its escalation
       if (ok) applied.unshift(al.action === 't' ? L.acts.t(al.dur) : L.acts[al.action]);
-      done += ok ? `, ${{ w: 'warned the author', t: `timed the author out for ${al.dur}`, k: 'kicked the author', b: 'banned the author', rn: 'renamed the author' }[al.action]}` : `, couldn't ${{ w: 'warn', t: 'time out', k: 'kick', b: 'ban', rn: 'rename' }[al.action]} the author (check my permissions/role position)`;
+      done += ok ? `, ${{ w: 'warned the author', t: `timed the author out for ${al.dur}`, k: 'kicked the author', b: `banned the author${al.dur ? ` for ${al.dur}` : ''}`, rn: 'renamed the author' }[al.action]}` : `, couldn't ${{ w: 'warn', t: 'time out', k: 'kick', b: 'ban', rn: 'rename' }[al.action]} the author (check my permissions/role position)`;
     } else if (deleted) await dm(`🛡️ Your message in **${guild.name}** was removed: an antivirus flags ${repo ? `a file in the ${repo.host} repo it links (${repo.label})` : `a file attached to it (${file})`}. Staff will take a look.`);
     // A public warning where the link was posted, so anyone who saw it knows; mentions only the author.
     applied = applied.join(L.and);

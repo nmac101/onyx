@@ -14,12 +14,13 @@ import { checkPastes } from './pastes.js';
 import { banEvasion, checkMember, checkReaction, namesOf, userTag } from './notify.js';
 import { modTime, onJoin, onLeave, onMessage, onModActivity, onPresence, POLL_MS, trackedStaff, userMessages } from './insights.js';
 import { handleNew, onEdit } from './edits.js';
-import { grantable, roleCommand } from './roles.js';
+import { grantable, membersCommand, roleCommand } from './roles.js';
 import { AUDIT_KINDS, noteAction, parseAlert, POWER } from './watchdog.js';
 import { customScripts, runLua, SCRIPT_TIMEOUT_MS } from './scripts.js';
 import { pruneInvites } from './invites.js';
 import { backfillRoles, onAuditRoles, roleGivers } from './roleadds.js';
 import { onReactionRole, parseReactionRoles } from './reactroles.js';
+import { onBulkDelete, onDelete, onEditLog, onMemberLog } from './serverlog.js';
 
 export const WARN_FILE = process.env.ONYX_WARN_FILE ?? new URL('./warnings.json', import.meta.url);
 // Notes (%n): private to mods, shown on the Warnings page: { "guild:user": [{ text, by, at }] }.
@@ -37,17 +38,18 @@ export const COMMANDS = {
   w: { lua: 'warn', perm: 'ModerateMembers', usage: 'w <user> [reason]', desc: `Warn: sends the user a warning by DM and records it. If you use it as a reply to one of their messages, that message is deleted too. Reaching a set number of warnings can trigger an automatic timeout, kick or ban (Settings › Moderation).` },
   t: { lua: 'timeout', perm: 'ModerateMembers', usage: 't <user> [1d|2h|30m] [reason]', desc: `Timeout: stops the user sending messages for a while and tells them by DM. Write the length as a number and a unit: s (seconds), m (minutes), h (hours), d (days) or w (weeks), for example 30m or 1h30m. With no length, the default from Settings › Moderation is used (10m unless changed).` },
   k: { lua: 'kick', perm: 'KickMembers', usage: 'k <user> [reason]', desc: `Kick: removes the user from the server (they can join again), tells them by DM, and deletes the messages they sent in the last 2 hours.` },
-  b: { lua: 'ban', perm: 'BanMembers', usage: 'b <user> [reason]', desc: `Ban: removes the user and stops them joining again, tells them by DM, and deletes the messages they sent in the last 2 hours. Also works on someone who has already left.` },
+  b: { lua: 'ban', perm: 'BanMembers', usage: 'b <user> [7d] [reason]', desc: `Ban: removes the user and stops them joining again, tells them by DM, and deletes the messages they sent in the last 2 hours. With a length before the reason (from 1m to 730d, for example 12h or 7d) Fluxer lifts the ban by itself after that time; without one, the ban is permanent. Also works on someone who has already left.` },
   dw: { lua: 'delwarn', perm: 'ModerateMembers', usage: 'dw <user> [number]', desc: `Delete warning: deletes the user's warning with that number (as numbered by {p}l), or all their warnings in this server if no number is given. Their warning count goes down, so later warnings trigger automatic actions again (Settings › Moderation). It can't be undone.` },
   ub: { lua: 'unban', perm: 'BanMembers', usage: 'ub <user> [reason]', desc: `Unban: removes the ban, so the user can join again.` },
   u: { lua: 'undo', perm: 'ModerateMembers', usage: 'u [user] [number…]', desc: `Undo: reverses the last thing you did with the bot in this server (note, warn, timeout, ban, unban, rename, role change or pause). Use it again to reverse the one before that. With a user (or as a reply to a {p}l log), reverses the newest note, warn, timeout, ban, unban, rename or role change on them, by any mod. If there is none, it lifts their current timeout or ban. With one or more numbers after the user (e.g. {p}u @user 2 4), undoes those warnings, as numbered by {p}l. As a reply to an anti-nuke alert, gives back the roles it removed (only those below your highest role; needs Manage Roles). Kicks and purges can't be reversed.` },
-  p: { lua: 'purge', perm: 'ManageMessages', usage: 'p <count> [@user] [#channel|all]', desc: `Purge: deletes the newest <count> messages (1 to 1000) in this channel. Add @user, or use it as a reply to them, to delete only that user's messages. Add #channel to do it in another channel, or the word all to do it in every channel normal members can send messages in (<count> then applies to each channel).` },
-  'p!': { lua: 'purge_all', perm: 'Administrator', usage: 'p! [@user] [#channel|all]', desc: `Purge everything: deletes every message in this channel. Add @user, or use it as a reply to them, to delete only that user's messages. Add #channel for another channel, or the word all for every channel normal members can send messages in (read-only channels are left alone); with all, the bot first asks you to repeat the command with the word confirm.` },
+  p: { lua: 'purge', perm: 'ManageMessages', usage: 'p <count> [@user] [#channel|all] [filter]', desc: `Purge: deletes the newest <count> messages (1 to 1000) in this channel. Add @user, or use it as a reply to them, to delete only that user's messages. Add a filter to delete only the newest <count> messages that match it, however old: files (messages with attachments), links (messages with a link or an embed) or "some text" in quotes (messages containing it, in any case). Add #channel to do it in another channel, or the word all to do it in every channel normal members can send messages in (<count> then applies to each channel).` },
+  'p!': { lua: 'purge_all', perm: 'Administrator', usage: 'p! [@user] [#channel|all] [filter]', desc: `Purge everything: deletes every message in this channel. Add @user, or use it as a reply to them, to delete only that user's messages. Takes the same filters as {p}p. Add #channel for another channel, or the word all for every channel normal members can send messages in (read-only channels are left alone); with all, the bot first asks you to repeat the command with the word confirm.` },
   pause: { lua: 'pause', perm: 'ManageChannels', usage: 'pause', desc: `Pause: stops normal members sending messages in this channel. Staff whose own role allows sending can still write. Use it again to unpause.` },
   'pause!': { lua: 'pause_all', perm: 'ManageChannels', usage: 'pause! confirm', desc: `Pause all: pauses every channel normal members can see (the word confirm is required, so it isn't run by accident). Run it again to unpause just those (channels paused with {p}pause stay paused); each goes back to how it was.` },
   s: { lua: 'slowmode', perm: 'ManageChannels', usage: 's <length|off> [#channel]', desc: `Slowmode: members must wait this long between messages in this channel, or in the #channel given. Write the length as a number and a unit: s (seconds), m (minutes) or h (hours), up to 6h, for example 10s or 1m30s; off (or 0) turns it off. With no length it shows the current slowmode. Staff with Manage Messages or Manage Channels don't have to wait.` },
   's!': { lua: 'slowmode_all', perm: 'ManageChannels', usage: 's! <length|off>', desc: `Slowmode all: the same in every text channel @everyone can see. Also {p}slowmode all <length|off>.` },
   r: { lua: 'roles', perm: 'ModerateMembers', usage: 'r [user|role]', desc: `Roles: with a user (or as a reply), lists their roles. With a role (its name, ID or @mention), shows its color, position and permissions. With nothing, lists every role in the server.` },
+  members: { lua: 'role_members', perm: 'ModerateMembers', usage: 'members <role>', desc: `Role members: lists who has a role (its name, ID or @mention; the start of the name is enough if only one role matches), and how many they are.` },
   ra: { lua: 'role_add', perm: 'ManageRoles', usage: 'ra <user> <role>[, <role>…]', desc: `Role add: gives the user one or more roles (each by name, ID or @mention; the start of the name is enough if only one role matches). Separate several with commas, or list mentions/IDs with spaces. Each role must be below your highest role and the bot's. Without Manage Roles, you can still give and take the roles a role grant (Settings › Moderation) allows your role. Also {p}r a and {p}role add.` },
   rr: { lua: 'role_remove', perm: 'ManageRoles', usage: 'rr <user> <role>[, <role>…]', desc: `Role remove: takes one or more roles from the user, like {p}ra. Also {p}r r and {p}role remove.` },
   rn: { lua: 'rename', perm: 'ManageNicknames', usage: 'rn <user> [new name]', desc: `Rename: changes the user's nickname in this server (up to 32 characters). The new name can use {rand} (a random name such as CleverOtter), {display} (their current display name) and {user} (their username), for example {display} (muted). With no new name, their nickname is removed. To also tell them why by DM, put the name in quotes and the reason after it: {p}rn @user "{rand}" Inappropriate name.` },
@@ -81,6 +83,12 @@ export function parseDuration(str) {
   return ms || null;
 }
 
+const MAX_BAN = 730 * 86400e3; // Fluxer's limits for a temporary ban: 1 minute to 730 days
+/** Is `str` a length a temporary ban can have? */
+export const isBanLength = (str) => { const ms = parseDuration(str); return ms >= 60e3 && ms <= MAX_BAN; };
+/** guild.ban() options for a ban of length `dur` ("7d"), or a permanent one without it. */
+export const banOptions = (reason, dur) => ({ reason, deleteMessageSeconds: PURGE_MS / 1000, ...(dur && { banDurationSeconds: parseDuration(dur) / 1000 }) });
+
 /**
  * Split args into { targetId, duration, reason }.
  * Target is the first arg if it's an ID/mention, otherwise the replied-to author.
@@ -111,7 +119,7 @@ export function helpText(PREFIX, guildId) {
   const lines = Object.entries(COMMANDS).map(([k, c]) => `\`${PREFIX}${c.usage}\` ${c.desc.split(':')[0]}${names[k] ? ` (also ${names[k].join(', ')})` : ''}`);
   const custom = [...new Set([...Object.keys(customCommands(guildId)), ...Object.keys(customScripts(guildId))])].filter((k) => !Object.hasOwn(COMMANDS, k));
   let text = `**Moderation** (needs the matching permission; reply to a message instead of giving <user>):\n${lines.join('\n')}
-**Tickets:** \`${PREFIX}to [user] [subject]\` (also ${PREFIX}ticket open; Moderate Members) opens a private channel with staff (and that user, if given), as does 🎫 on a ticket panel (anyone); in it, \`${PREFIX}tcc [reason]\` (also ${PREFIX}ticket close completed) closes it as completed and \`${PREFIX}tcn [reason]\` (also ${PREFIX}ticket close notplanned) as not planned, DMing the opener (the opener can also just \`${PREFIX}tc\`, also ${PREFIX}ticket close); \`${PREFIX}pin [new name]\` in it (Moderate Members) moves it to the pinned tickets category and renames it. \`${PREFIX}help\` (also ${PREFIX}h) shows this.
+**Tickets:** \`${PREFIX}to [user] [subject]\` (also ${PREFIX}ticket open; Moderate Members) opens a private channel with staff (and that user), as does 🎫 on a ticket panel (anyone); in it, \`${PREFIX}tcc [reason]\` (also ${PREFIX}ticket close completed) closes it as completed, \`${PREFIX}tcn [reason]\` (also ${PREFIX}ticket close notplanned) as not planned, DMing the opener (who can also use \`${PREFIX}tc\`); \`${PREFIX}pin [new name]\` (Moderate Members) pins and renames it. \`${PREFIX}help\` (also ${PREFIX}h) shows this.
 Aliases: \`${PREFIX}as @user\` = \`${PREFIX}a s @user\`. Chain: \`;\`/\`&\` run both, \`&&\` if it worked, \`||\` if it failed. Add \`-s\` to run it silently, \`-dm\` for its result by DM. More: web UI › Documentation.`;
   if (custom.length) text += `\n**Custom:** ${custom.map((k) => `\`${PREFIX}${k}\``).join(', ')}`;
   return text.length > 2000 ? text.slice(0, 1997) + '...' : text; // message length limit
@@ -127,7 +135,7 @@ export function pickMessage(lines, fallback, vars) {
 }
 
 /**
- * Automatic actions, one rule per line: "<warnings> timeout <duration>" (or mute), "<warnings> kick", "<warnings> ban".
+ * Automatic actions, one rule per line: "<warnings> timeout <duration>" (or mute), "<warnings> kick", "<warnings> ban [duration]".
  * Returns { rules: [{ count, action, ms, dur }], errors: [bad lines] }.
  */
 export function parseAutoActions(text) {
@@ -136,7 +144,7 @@ export function parseAutoActions(text) {
     const m = line.match(/^(\d+)\s+(timeout|mute|kick|ban)(?:\s+(\S+))?$/i);
     const action = m && (m[2].toLowerCase() === 'mute' ? 'timeout' : m[2].toLowerCase());
     const ms = action === 'timeout' ? parseDuration(m[3]) : null;
-    if (!m || Number(m[1]) < 1 || (action === 'timeout' ? !ms : m[3])) errors.push(line);
+    if (!m || Number(m[1]) < 1 || (action === 'timeout' ? !ms : m[3] && !(action === 'ban' && isBanLength(m[3])))) errors.push(line);
     else rules.push({ count: Number(m[1]), action, ms, dur: m[3]?.toLowerCase() });
   }
   return { rules, errors };
@@ -211,9 +219,9 @@ async function autoAction(rule, { target, targetId, guild, dm, by, via }) {
       await purge(guild, targetId, PURGE_MS);
       return { text: `\n👢 Automatically kicked (${rule.count} warnings).`, applied: 'kick', at: log('k') };
     }
-    await dm(`🔨 You were automatically banned from **${guild.name}** (${rule.count} warnings).`);
-    await guild.ban(targetId, { reason: why, deleteMessageSeconds: PURGE_MS / 1000 });
-    return { text: `\n🔨 Automatically banned (${rule.count} warnings).`, applied: 'ban', at: log('b') };
+    await dm(`🔨 You were automatically banned from **${guild.name}**${rule.dur ? ` for ${rule.dur}` : ''} (${rule.count} warnings).`);
+    await guild.ban(targetId, banOptions(why, rule.dur));
+    return { text: `\n🔨 Automatically banned${rule.dur ? ` for ${rule.dur}` : ''} (${rule.count} warnings).`, applied: 'ban', at: log('b') };
   } catch (err) {
     console.error(err);
     return { text: `\n❌ Automatic ${rule.action} failed: ${err.message}` };
@@ -247,8 +255,9 @@ export function parseActionAliases(text) {
     const action = m && ACTION_KEYS[m[2].toLowerCase()];
     let rest = m?.[3]?.trim() ?? '', dur = null, nick = null;
     if (action === 't') [dur, rest] = [rest.split(/\s+/)[0], rest.split(/\s+/).slice(1).join(' ')];
+    if (action === 'b' && parseDuration(rest.split(/\s+/)[0])) [dur, rest] = [rest.split(/\s+/)[0], rest.split(/\s+/).slice(1).join(' ')]; // optional: a temporary ban
     if (action === 'rn') [nick, rest] = nickArg(rest) ?? [null, rest];
-    if (!m || (action === 't' && !parseDuration(dur)) || (action === 'rn' && nick === null)) { errors.push(line); continue; }
+    if (!m || (action === 't' && !parseDuration(dur)) || (action === 'b' && dur && !isBanLength(dur)) || (action === 'rn' && nick === null)) { errors.push(line); continue; }
     // Escalation, in order: "; timeout 3d; ban; expires 30d" = 2nd violation a 3 day timeout, 3rd and later a ban.
     const steps = [];
     let expires = null, ok = true;
@@ -258,7 +267,7 @@ export function parseActionAliases(text) {
       // A later step has no reason, so all of it is the name: "rename {display} (muted)"; quotes optional.
       const rn = p.match(/^rename\s+(?:"([^"]*)"|([^"]+))$/i), rnNick = rn && (rn[1] ?? rn[2].trim());
       const a = st && ACTION_KEYS[st[1].toLowerCase()];
-      if (st && (a === 't' ? parseDuration(st[2]) : !st[2])) steps.push({ count: steps.length + 2, action: a, dur: st[2]?.toLowerCase() ?? null });
+      if (st && (a === 't' ? parseDuration(st[2]) : !st[2] || (a === 'b' && isBanLength(st[2])))) steps.push({ count: steps.length + 2, action: a, dur: st[2]?.toLowerCase() ?? null });
       else if (rn) steps.push({ count: steps.length + 2, action: 'rn', dur: null, nick: rnNick });
       else if (ex && parseDuration(ex[1]) && expires === null) expires = parseDuration(ex[1]);
       else ok = false;
@@ -388,7 +397,7 @@ export function historyText(guild, userId) {
   const warns = loadWarns()[key] ?? [], notes = loadJson(NOTE_FILE)[key] ?? [], actions = loadJson(ACTION_FILE)[key] ?? [];
   const head = `📋 **<@${userId}>** in **${guild.name}**: ${warns.length} warning(s), ${actions.length} other action(s), ${notes.length} note(s)`;
   const sec = (title, list, fmt) => (list.length ? [`**${title}**`, ...list.map(fmt)] : []);
-  const did = { t: (a) => `🔇 timed out for ${a.dur}`, k: () => '👢 kicked', b: () => '🔨 banned', ub: () => '✅ unbanned', ut: () => '🔊 timeout removed', ra: (a) => `➕ given ${a.roles.map((r) => `<@&${r}>`).join(', ')}`, rr: (a) => `➖ lost ${a.roles.map((r) => `<@&${r}>`).join(', ')}` };
+  const did = { t: (a) => `🔇 timed out for ${a.dur}`, k: () => '👢 kicked', b: (a) => `🔨 banned${a.dur ? ` for ${a.dur}` : ''}`, ub: () => '✅ unbanned', ut: () => '🔊 timeout removed', ra: (a) => `➕ given ${a.roles.map((r) => `<@&${r}>`).join(', ')}`, rr: (a) => `➖ lost ${a.roles.map((r) => `<@&${r}>`).join(', ')}` };
   const by = (e) => (e.via ? `**${e.via}**` : `<@${e.by}>`); // automatic: what did it, not @Onyx
   let lines = [
     ...sec('Warnings', warns, (w, i) => `${i + 1}. ${when(w.at)} by ${by(w)}: ${w.reason}`),
@@ -879,6 +888,12 @@ async function act(message, key, args, PREFIX, opts) {
     await message.delete().catch(() => {});
     return message.send(r.text);
   }
+  if (name === 'members') {
+    const r = await membersCommand(guild, args.join(' '), PREFIX).catch((e) => ({ error: `❌ Failed: ${e.message}` }));
+    if (r.error) return message.reply(r.error);
+    await message.send({ content: r.text, allowedMentions: { parse: [] } });
+    return message.delete().catch(() => {});
+  }
   if (name === 'r' || name === 'ra' || name === 'rr') {
     const r = await roleCommand(message, name, args, replied, mod, PREFIX, opts).catch((e) => ({ error: `❌ Failed: ${e.message}` }));
     if (r.error) return message.reply(r.error);
@@ -891,12 +906,12 @@ async function act(message, key, args, PREFIX, opts) {
     if (r.error) return message.reply(r.error);
     record(guild.id, mod.id, { action: name, msg: message.id });
     await message.delete().catch(() => {});
-    const note = await message.send(r.text).catch(() => null);
+    const note = await message.send({ content: r.text, allowedMentions: { parse: [] } }).catch(() => null); // it quotes the mod's "some text" filter: no pings
     if (note) setTimeout(() => note.delete?.().catch(() => {}), 5000).unref(); // don't leave clutter in a just-cleaned channel
     return;
   }
 
-  const parsed = parseArgs(args, replied?.author?.id, name === 't');
+  const parsed = parseArgs(args, replied?.author?.id, name === 't' || name === 'b');
   const { targetId, duration: given, reason: typed } = parsed;
   // No duration given: the default from Settings (validated on save), else 10m.
   // An alias as the whole reason (%k @user s): its reason, and for %t its duration unless one was typed.
@@ -908,7 +923,7 @@ async function act(message, key, args, PREFIX, opts) {
   // Used as a reason, an escalating alias still counts as a violation (the command's action still wins).
   if (alias && targetId) esc = escalate(alias, aliasName, guild.id, targetId);
   const reason = alias ? (esc ? `${alias.reason} ${esc.tag}` : alias.reason) + (note ? ` — ${note}` : '') : typed;
-  const durText = given ? args.find(parseDuration) : alias?.dur ?? (parseDuration(opts.defaultTimeout) ? opts.defaultTimeout : '10m');
+  const durText = given ? args.find(parseDuration) : name === 'b' ? (esc ?? alias)?.action === 'b' ? (esc ?? alias).dur : null : (alias?.action === 't' ? alias.dur : null) ?? (parseDuration(opts.defaultTimeout) ? opts.defaultTimeout : '10m');
   const duration = given ?? parseDuration(durText);
   const usage = PREFIX + (preset ? COMMANDS.a.usage : command.usage);
   if (!targetId) return message.reply(`Usage: \`${usage}\`, or reply to (or forward) a message with \`${usage.replace(' <user>', '')}\``);
@@ -916,6 +931,7 @@ async function act(message, key, args, PREFIX, opts) {
     await message.send(await logPayload(guild, targetId));
     return message.delete().catch(() => {});
   }
+  if (name === 'b' && durText && !isBanLength(durText)) return message.reply('❌ A temporary ban can last from 1m to 730d. Leave the length out for a permanent ban.');
   if (targetId === message.author.id) return message.reply("❌ You can't moderate yourself.");
   if (targetId === message.client.user?.id) return message.reply('❌ Nice try.');
 
@@ -988,11 +1004,11 @@ async function act(message, key, args, PREFIX, opts) {
         await done(pickMessage(opts.kickBanMessages, '👢 Kicked **{user}**: {reason}', { user: tag, reason, mod: userTag(message.author), action: 'kicked' }));
         return purge(guild, targetId, PURGE_MS); // after the reply: across every channel it can take minutes
       case 'b':
-        await dm(`🔨 You were banned from **${guild.name}**: ${reason}`);
-        await guild.ban(targetId, { reason: auditReason, deleteMessageSeconds: PURGE_MS / 1000 }); // Fluxer purges server-side
+        await dm(`🔨 You were banned from **${guild.name}**${durText ? ` for ${durText}` : ''}: ${reason}`);
+        await guild.ban(targetId, banOptions(auditReason, durText)); // Fluxer purges server-side
         noteAction(guild, message.author.id, 'remove', message.client, opts);
-        rec({ action: 'b', target: targetId, tag, at: logAction(guild.id, targetId, { action: 'b', reason, by: message.author.id, names: targetNames }) });
-        return done(pickMessage(opts.kickBanMessages, '🔨 Banned **{user}**: {reason}', { user: tag, reason, mod: userTag(message.author), action: 'banned' }));
+        rec({ action: 'b', target: targetId, tag, at: logAction(guild.id, targetId, { action: 'b', dur: durText ?? undefined, reason, by: message.author.id, names: targetNames }) });
+        return done(pickMessage(opts.kickBanMessages, `🔨 Banned **{user}**${durText ? ` for ${durText}` : ''}: {reason}`, { user: tag, reason, mod: userTag(message.author), action: durText ? `banned for ${durText}` : 'banned' }));
       case 'rn': { // %rn <user> [new name] or %rn <user> "<new name>" <reason>
         const rest = args.slice(args[0] && parseUserMention(args[0]) === targetId ? 1 : 0).join(' ').trim();
         const [template, why] = rest.startsWith('"') ? nickArg(rest) ?? [rest, ''] : [rest, ''];
@@ -1361,6 +1377,11 @@ export async function startBot({ token, guilds = {} }) {
   c.on(Events.VoiceStatesSync, onVoiceSync);
   c.on(Events.VoiceStateUpdate, (s) => onVoiceState(c, s, hubs).catch((e) => console.error(e)));
   c.on(Events.GuildMemberAdd, (m) => onJoin(m.guild.id));
+  c.on(Events.GuildMemberAdd, (m) => onMemberLog(c, m, true, guilds));
+  c.on(Events.GuildMemberRemove, (m) => onMemberLog(c, m, false, guilds));
+  c.on(Events.MessageDelete, (m) => onDelete(c, m, guilds));
+  c.on(Events.MessageDeleteBulk, (p) => onBulkDelete(c, p, guilds));
+  c.on(Events.MessageUpdate, (old, m) => onEditLog(c, old, m, guilds));
   // AutoMod's member name rules: on joining, and when a name changes (not on every other member update).
   const nameCheck = (m) => checkName(m, c, guilds[m.guild.id] ?? {}).catch((e) => console.error(e));
   // Notifications (ban evasion, impersonation, returning offenders, raids): same moments.

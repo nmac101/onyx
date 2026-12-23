@@ -4,7 +4,7 @@
 import { PermissionFlags } from '@fluxerjs/core';
 import { randomBytes, randomInt } from 'node:crypto';
 import { readJson, writeJson } from './store.js';
-import { logAction, nickFrom, parseActionAliases, parseDuration, PURGE_MS, resolveAlias, warnMember } from './bot.js';
+import { banOptions, logAction, nickFrom, parseActionAliases, parseDuration, PURGE_MS, resolveAlias, warnMember } from './bot.js';
 import { addViolation } from './violations.js';
 import { purge } from './purge.js';
 import { namesOf } from './notify.js';
@@ -371,11 +371,11 @@ async function enforce({ guild, member, client, message, content, opts }) {
         return done.push(ok ? `${label}timed out for ${dur}` : `${label}couldn't time out (check my role position)`);
       }
       const ban = action === 'b';
-      await dm(`${ban ? '🔨 You were banned from' : '👢 You were kicked from'} **${guild.name}** by AutoMod: ${reason}`); // DM first, before we lose a shared server
-      gone = await (ban ? guild.ban(member.id, { reason: `AutoMod: ${rule.name}`, deleteMessageSeconds: PURGE_MS / 1000 })
+      await dm(`${ban ? '🔨 You were banned from' : '👢 You were kicked from'} **${guild.name}**${ban && dur ? ` for ${dur}` : ''} by AutoMod: ${reason}`); // DM first, before we lose a shared server
+      gone = await (ban ? guild.ban(member.id, banOptions(`AutoMod: ${rule.name}`, dur))
         : member.kick(`AutoMod: ${rule.name}`).then(() => message && purge(guild, member.id, PURGE_MS))).then(() => true, () => false); // a name rule: the name is the problem, and the purge costs ~40 API calls
-      if (gone) logAction(guild.id, member.id, { action, reason, by: client.user?.id, names, via: `AutoMod: ${rule.name}` }); // names: for ban evasion checks
-      done.push(gone ? `${label}${ban ? 'banned' : 'kicked'}` : `${label}couldn't ${ban ? 'ban' : 'kick'} (check my permissions/role position)`);
+      if (gone) logAction(guild.id, member.id, { action, dur: dur ?? undefined, reason, by: client.user?.id, names, via: `AutoMod: ${rule.name}` }); // names: for ban evasion checks
+      done.push(gone ? `${label}${ban ? 'banned' : 'kicked'}${ban && dur ? ` for ${dur}` : ''}` : `${label}couldn't ${ban ? 'ban' : 'kick'} (check my permissions/role position)`);
     };
     if (rule.timeout) await act({ action: 't', dur: rule.timeout });
     if (rule.warn) await act({ action: 'w', reason: why });

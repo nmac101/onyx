@@ -1,7 +1,7 @@
 # Onyx
 
-A moderation bot for [Fluxer](https://fluxer.app) with a web UI: warnings, timeouts, kicks and bans with undo, AutoMod,
-tickets, Join to Create voice channels, reaction roles, anti-nuke, a malware scan for linked repos and files, and custom
+A moderation bot for [Fluxer](https://fluxer.app) with a web UI: warnings, timeouts, kicks and (temporary) bans with undo, AutoMod,
+tickets, Join to Create voice channels, reaction roles, anti-nuke, a log of deleted and edited messages, joins and leaves, a malware scan for linked repos and files, and custom
 commands in Lua.
 
 ## Run it

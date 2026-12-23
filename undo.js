@@ -4,7 +4,7 @@
 // Kicks and purges can't be undone: %u says so and drops them from the history.
 import { PermissionFlags } from '@fluxerjs/core';
 import { readJson, writeJson } from './store.js';
-import { COMMANDS, NOTE_FILE, WARN_FILE, topRole, unlogAction } from './bot.js';
+import { ACTION_FILE, COMMANDS, NOTE_FILE, parseDuration, WARN_FILE, topRole, unlogAction } from './bot.js';
 import { isPaused, pauseCommand } from './pause.js';
 import { undoSlowmode } from './slowmode.js';
 import { removeViolation } from './violations.js';
@@ -124,10 +124,14 @@ async function undoRecord(guild, rec, by, why, opts) {
       await guild.unban(rec.target, why);
       unlogAction(guild.id, rec.target, rec.at);
       return { text: `↩️ Unbanned ${who}.` };
-    case 'ub':
-      await guild.ban(rec.target, { reason: why });
+    case 'ub': {
+      // The lifted ban was temporary: only for the time it had left, not forever.
+      const last = readJson(ACTION_FILE)[`${guild.id}:${rec.target}`]?.findLast((a) => a.action === 'b');
+      const left = last?.dur && Math.max(60, Math.round((Date.parse(last.at) + parseDuration(last.dur) - Date.now()) / 1000));
+      await guild.ban(rec.target, { reason: why, ...(left && { banDurationSeconds: left }) });
       unlogAction(guild.id, rec.target, rec.at);
       return { text: `↩️ Banned ${who} again.` };
+    }
     case 'ra':
     case 'rr': {
       const m = await guild.members.resolve(rec.target);

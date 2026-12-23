@@ -2,7 +2,7 @@
 // Per community: { guildId: [{ type, user, other, text, at, read }] }, newest last, up to KEEP.
 import { PermissionFlags } from '@fluxerjs/core';
 import { readJson as loadJson, writeJson } from './store.js';
-import { ACTION_FILE, WARN_FILE } from './bot.js';
+import { ACTION_FILE, parseDuration, WARN_FILE } from './bot.js';
 import { visibleTo } from './purge.js';
 import { summary } from './insights.js';
 
@@ -75,7 +75,8 @@ export function banEvasion(gid, userId, names) {
     const [g, user] = key.split(':');
     if (g !== gid || user === userId) continue;
     const last = list.filter((a) => a.action === 'b' || a.action === 'ub').at(-1);
-    const pair = last?.action === 'b' && match(names.filter((n) => !commonName(n)), (last.names ?? []).filter((n) => !commonName(n)));
+    const over = last?.dur && Date.parse(last.at) + parseDuration(last.dur) < Date.now(); // a temporary ban that ran out
+    const pair = last?.action === 'b' && !over && match(names.filter((n) => !commonName(n)), (last.names ?? []).filter((n) => !commonName(n)));
     if (pair) return { user, pair };
   }
   return null;

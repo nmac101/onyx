@@ -51,6 +51,27 @@ function roleInfo(role) {
     `Permissions: ${perms.join(', ') || 'none'}`].join('\n').slice(0, 2000);
 }
 
+/** %members <role>: who has a role. Returns { text } or { error }. */
+export async function membersCommand(guild, text, PREFIX) {
+  if (!text) return { error: `Usage: \`${PREFIX}members <role>\`` };
+  const role = findRole(guild, text);
+  if (!role) return { error: `❌ No role matches \`${text.slice(0, 100)}\`.` };
+  const found = [];
+  for (let after; ;) { // from Fluxer, not the cache: it doesn't hold everyone
+    const page = await guild.members.fetch({ limit: 1000, after });
+    found.push(...page.filter((m) => m.roles.roleIds.includes(role.id)));
+    if (page.length < 1000) break;
+    after = page.at(-1).id;
+  }
+  let out = `🎭 **${found.length} member(s)** with **${role.name}**${found.length ? ': ' : ''}`;
+  for (const [i, m] of found.entries()) {
+    const next = `${i ? ', ' : ''}<@${m.id}> (${userTag(m.user)})`;
+    if (out.length + next.length > 1950) { out += ` and ${found.length - i} more`; break; } // message length limit
+    out += next;
+  }
+  return { text: out };
+}
+
 /**
  * %r [user | role], %ra <user> <role>, %rr <user> <role>. Returns { text } (to post), { error }, and for a change
  * `rec` (for %u).

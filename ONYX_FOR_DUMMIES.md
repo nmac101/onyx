@@ -50,6 +50,7 @@ You can point at someone in **3 ways**: `@user`, their **ID number**, or by **re
 | `%t @user 10m why` | **Timeout.** They can't talk for a while. | Sitting in the naughty corner 🪑 |
 | `%k @user why` | **Kick.** Out of the server (they can come back). | Sent out of the room 🚪 |
 | `%b @user why` | **Ban.** Out, and they can't come back. | Locked out 🔒 |
+| `%b @user 7d why` | **Ban for a while.** They can come back after 7 days. | Locked out for a week ⏳ |
 | `%ub @user why` | **Unban.** Lets them come back. | Unlocking the door 🔓 |
 
 ### ⏰ Time words for `%t`
@@ -64,6 +65,7 @@ You can point at someone in **3 ways**: `@user`, their **ID number**, or by **re
 |---|---|
 | `%p 20` | Deletes the last **20** messages here. 🧽 |
 | `%p 20 @user` | Deletes only **that person's** messages. |
+| `%p 20 links` | Deletes only messages with **links**. Also `files`, or a text in quotes: `%p 20 "free nitro"`. |
 | `%pause` | **Pause** this channel. Normal members can't talk. Type it again to un-pause. ⏸️ |
 | `%pause! confirm` | Pause **every** channel. Type it again to un-pause them all. 🛑 |
 | `%s 10s` | **Slowmode**: people must wait 10 seconds between messages here. Add a `#channel` to do another channel; `%s off` stops it. 🐢 |
@@ -71,6 +73,7 @@ You can point at someone in **3 ways**: `@user`, their **ID number**, or by **re
 | `%u` | **Oops button.** Undoes your last action. Press again for the one before. ↩️ |
 | `%r @user` | Shows that person's **roles**. `%r trusted` shows info on a role, `%r` alone lists every role. 🎭 |
 | `%ra @user trusted` / `%rr @user trusted` | **Gives** / **takes** a role (also `%r a`, `%r r`, `%role add`, `%role remove`). |
+| `%members trusted` | Lists **who has** a role. 👥 |
 | `%u @user` | Takes back the **newest** note, warning, timeout, ban, unban or role change on that person, whichever mod did it. Nothing to take back? It just lifts their timeout or ban. |
 | `%u @user 2 4` | Takes back **those** warnings (the numbers `%l` shows), and any automatic timeout or ban they caused. |
 | `%n @user note` | A **secret note** about someone. Only mods can see it. The person is never told. 🤫 |

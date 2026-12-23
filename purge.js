@@ -4,13 +4,13 @@ import { PermissionFlags, parseUserMention } from '@fluxerjs/core';
 
 /**
  * Delete messages in one channel, newest first: up to `limit`, optionally only `userId`'s, only newer than `since`,
- * only older than message `before`. Returns how many were deleted. Throws on API errors (e.g. no access).
+ * only older than message `before`, only those `match` accepts. Returns how many were deleted. Throws on API errors (e.g. no access).
  */
-export async function purgeChannel(ch, { userId, limit = Infinity, since = 0, before } = {}) {
+export async function purgeChannel(ch, { userId, limit = Infinity, since = 0, before, match } = {}) {
   let count = 0;
   while (count < limit) {
     const batch = [...(await ch.messages.fetch({ limit: 100, before })).values()];
-    const ids = batch.filter((m) => (!userId || m.author.id === userId) && m.createdAt.getTime() >= since)
+    const ids = batch.filter((m) => (!userId || m.author.id === userId) && m.createdAt.getTime() >= since && (!match || match(m)))
       .slice(0, limit - count).map((m) => m.id);
     if (ids.length) count += (await ch.bulkDelete(ids)).length;
     // Stop at the last page, or once a page reaches back past the window.
@@ -61,15 +61,32 @@ export function visibleTo(guild, ch, roleId, perm = PermissionFlags.ViewChannel)
   return (perms & perm) === perm;
 }
 
+// What a purge can be limited to, besides "some text" in quotes.
+const FILTERS = {
+  files: (m) => m.attachments?.size > 0,
+  links: (m) => /https?:\/\//i.test(m.content ?? '') || m.embeds?.length > 0,
+};
 /**
  * %p <count> [@user] [#channel|all]   (or reply to a user instead of @user)
  * %p! [@user] [#channel|all]          (everything; "all" also needs "confirm")
+ * Either can end with a filter: files, links or "some text".
  * Returns the text to report.
  */
 export async function purgeCommand(message, name, args, replied, PREFIX, { purgeRole } = {}) {
   const wipe = name === 'p!';
   let count = null, userId = null, where = null, confirm = false;
+  let match = null, only = '';
+  const text = args.join(' ').match(/"([^"]+)"/);
+  if (text) {
+    const t = text[1].toLowerCase();
+    match = (m) => (m.content ?? '').toLowerCase().includes(t);
+    only = ` containing "${text[1]}"`;
+    args = args.join(' ').replace(text[0], ' ').split(/\s+/).filter(Boolean);
+  }
   for (const a of args) {
+    const filter = Object.hasOwn(FILTERS, a.toLowerCase()) && a.toLowerCase();
+    if (filter && match) return { error: '❌ Use one filter at a time: `files`, `links` or `"some text"`.' };
+    if (filter) { match = FILTERS[filter]; only = ` with ${filter}`; continue; }
     const ch = a.match(/^<#(\d+)>$/);
     if (ch) where = ch[1];
     else if (a.toLowerCase() === 'all') where = 'all';
@@ -79,7 +96,7 @@ export async function purgeCommand(message, name, args, replied, PREFIX, { purge
     else return { error: `❌ I don't understand \`${a}\`.` };
   }
   userId ??= replied?.author?.id ?? null;
-  const usage = wipe ? `${PREFIX}p! [@user] [#channel|all]` : `${PREFIX}p <1-1000> [@user] [#channel|all]`;
+  const usage = wipe ? `${PREFIX}p! [@user] [#channel|all] [files|links|"text"]` : `${PREFIX}p <1-1000> [@user] [#channel|all] [files|links|"text"]`;
   if (!wipe && !(count >= 1 && count <= 1000)) return { error: `Usage: \`${usage}\` (or reply to a user to delete only theirs).` };
 
   const guild = message.guild;
@@ -88,18 +105,18 @@ export async function purgeCommand(message, name, args, replied, PREFIX, { purge
     : [guild.channels.get(where ?? message.channelId)].filter(Boolean);
   if (!channels.length) return { error: where === 'all' ? '❌ No channels match.' : "❌ I can't find that channel." };
   if (wipe && where === 'all' && !confirm) {
-    return { error: `⚠️ This deletes ${userId ? `every message from <@${userId}>` : 'EVERY message'} in ${channels.length} channel(s). Run \`${PREFIX}p! ${userId ? `<@${userId}> ` : ''}all confirm\` to go ahead.` };
+    return { error: `⚠️ This deletes ${userId ? `every message from <@${userId}>` : 'EVERY message'}${only} in ${channels.length} channel(s). Run \`${PREFIX}p! ${userId ? `<@${userId}> ` : ''}${text?.[0] ?? only.replace(' with ', '')}${only ? ' ' : ''}all confirm\` to go ahead.` };
   }
 
   let deleted = 0, failed = 0;
   for (const ch of channels) {
     try {
-      deleted += await purgeChannel(ch, { userId, limit: wipe ? Infinity : count, before: ch.id === message.channelId ? message.id : undefined });
+      deleted += await purgeChannel(ch, { userId, match, limit: wipe ? Infinity : count, before: ch.id === message.channelId ? message.id : undefined });
     } catch (err) {
       failed++;
       console.error(`purge #${ch.name}: ${err.message}`);
     }
   }
   const scope = channels.length === 1 ? `<#${channels[0].id}>` : `${channels.length} channels`;
-  return { text: `🧹 Deleted ${deleted} message(s)${userId ? ` from <@${userId}>` : ''} in ${scope}.${failed ? ` Couldn't access ${failed} channel(s).` : ''}` };
+  return { text: `🧹 Deleted ${deleted} message(s)${userId ? ` from <@${userId}>` : ''}${only} in ${scope}.${failed ? ` Couldn't access ${failed} channel(s).` : ''}` };
 }

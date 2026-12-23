@@ -398,6 +398,85 @@ const cases = [
     assert(l.includes(`ban ${ID.gone} (mod: raid) purge 7200s`), l);
     done(l, /^send: 🔨 Banned \*\*\d+\*\*: raid$/);
   }],
+  ['%b with a length: a temporary ban (also from aliases); %u of its unban bans only for the time left; it stops counting as banned after', async () => {
+    const calls = [], ban0 = guild.ban;
+    guild.ban = async (id, o) => (calls.push(o.banDurationSeconds), ban0(id, o));
+    const actions = () => JSON.parse(readFileSync(process.env.ONYX_ACTION_FILE)), key = `${guild.id}:${ID.gone}`;
+    try {
+      done(await run(`%b ${ID.gone} 7d raid`), /^send: 🔨 Banned \*\*\d+\*\* for 7d: raid$/);
+      assert.deepEqual([actions()[key].at(-1).dur, actions()[key].at(-1).reason], ['7d', 'raid']);
+      assert.match((await run(`%l ${ID.gone}`))[0], /🔨 banned for 7d by/);
+      done(await run(`%ub ${ID.gone}`), /Unbanned/);
+      replied(await run('%u'), /Banned .* again/);
+      done(await run(`%b ${ID.gone} raid`), /Banned \*\*\d+\*\*: raid$/);
+      for (const d of ['30s', '731d']) replied(await run(`%b ${ID.gone} ${d}`), /from 1m to 730d/);
+      const opts = { actionAliases: 'x = ban 2d Raid; ban\nq = timeout 10m Spam' };
+      done(await run(`%a ${ID.gone} x`, ID.mod, null, 'c1', opts), /for 2d: Raid \(1\/2\)$/);
+      done(await run(`%bx ${ID.gone}`, ID.mod, null, 'c1', opts), /\*\*: Raid \(2\/2\)$/); // 2nd time: permanent
+      done(await run(`%b ${ID.gone} q`, ID.mod, null, 'c1', opts), /\*\*: Spam$/); // a timeout's length isn't the ban's
+      done(await run(`%t ${ID.user} x`, ID.mod, null, 'c1', opts), /Timed out/);
+      assert(log.some((l) => l.startsWith('timeout user 600000ms')), log); // nor the other way round
+      assert.deepEqual(calls, [604800, 604800, undefined, 172800, undefined, undefined]);
+      assert.deepEqual(parseActionAliases('a = warn x; ban 7d\nb = ban 5s x\nc = warn x; ban 5s').errors, ['b = ban 5s x', 'c = warn x; ban 5s']);
+      const { banEvasion } = await import('./notify.js'), before = actions();
+      const at = (days) => new Date(Date.now() - days * 86400e3).toISOString();
+      for (const [days, hit] of [[1, true], [8, false]]) {
+        writeFileSync(process.env.ONYX_ACTION_FILE, JSON.stringify({ [key]: [{ action: 'b', dur: '7d', names: ['Zorgblatt'], at: at(days) }] }));
+        assert.equal(Boolean(banEvasion(guild.id, ID.user, ['Zorgblatt'])), hit);
+      }
+      writeFileSync(process.env.ONYX_ACTION_FILE, JSON.stringify(before));
+    } finally { guild.ban = ban0; }
+  }],
+  ['%members: who has a role, across pages', async () => {
+    guild.roles.set('300000000000000071', { id: '300000000000000071', name: 'Artists', position: 2 });
+    const mk = (i, has) => ({ id: String(i), user: { username: `u${i}` }, roles: { roleIds: has ? ['300000000000000071'] : [] } });
+    const all = Array.from({ length: 1002 }, (_, i) => mk(i, i === 3 || i === 1001));
+    guild.members.fetch = async ({ limit, after }) => all.slice(after ? Number(after) + 1 : 0).slice(0, limit);
+    try {
+      done(await run('%members art'), /^send: 🎭 \*\*2 member\(s\)\*\* with \*\*Artists\*\*: <@3> \(u3\), <@1001> \(u1001\)$/);
+      all.forEach((m) => { m.roles.roleIds = ['300000000000000071']; });
+      const l = await run('%members Artists');
+      done(l, /1002 member\(s\).* and \d+ more$/);
+      assert(l[0].length < 2010);
+      replied(await run('%members'), /Usage/);
+      replied(await run('%members nope'), /No role matches/);
+      assert.deepEqual(await run('%members art', ID.user), ['deleted']);
+    } finally { guild.roles.delete('300000000000000071'); delete guild.members.fetch; }
+  }],
+  ['server log: deleted, purged and edited messages from public channels, joins and leaves; no commands, bots or staff channels', async () => {
+    const sl = await import('./serverlog.js');
+    const sent = [], client = { user: { id: ID.bot }, guilds: new Map([[guild.id, guild]]), channels: { send: async (id, t) => sent.push([id, t]) } };
+    const guilds = { [guild.id]: { messageLog: 'log-m', memberLog: 'log-u' } };
+    const msg = (content, o = {}) => ({ id: '1', guildId: guild.id, channelId: 'c1', content, authorId: ID.user, author: { id: ID.user }, createdAt: new Date(), ...o });
+    sl.onDelete(client, msg('bye\nall'), guilds);
+    sl.onDelete(client, msg(''), guilds);
+    guild.channels.set('priv', { id: 'priv', type: 12, parentId: 'c1', isThread: () => true });
+    guild.channels.set('thr', { id: 'thr', type: 11, parentId: 'c1', isThread: () => true });
+    try {
+      for (const o of [{ author: { id: 'b', bot: true } }, { authorId: ID.bot }, { authorId: null, author: null }, { channelId: '500000000000000005' }, { channelId: 'priv' }, { channelId: 'gone' }]) sl.onDelete(client, msg('SECRET', o), guilds);
+      sl.onDelete(client, msg('%n @user SECRET'), guilds);
+      sl.onDelete(client, msg('SECRET'), {}); // not set up
+      sl.onDelete(client, msg('in thread', { channelId: 'thr' }), guilds);
+    } finally { guild.channels.delete('priv'); guild.channels.delete('thr'); }
+    sl.onBulkDelete(client, { guildId: guild.id, channelId: 'c1', ids: ['1', '2'], messages: [msg('spam'), msg(null, { authorId: null })] }, guilds);
+    sl.onEditLog(client, msg('old'), msg('new'), guilds);
+    sl.onEditLog(client, msg('same'), msg('same'), guilds);
+    sl.onEditLog(client, null, msg('SECRET'), guilds);
+    sl.onMemberLog(client, members[ID.user], true, guilds);
+    sl.onMemberLog(client, members[ID.user], false, guilds);
+    await sl.flush(client);
+    assert.deepEqual(sent.map((s) => s[0]), ['log-m', 'log-u']); // batched: one message each
+    const m = sent[0][1].content;
+    assert.match(m, /^🗑️ Message by <@100000000000000003> deleted in <#c1>, sent <t:\d+:R>:\n> bye\n> all\n🗑️ .*\n> \*\(no text/);
+    assert.match(m, /in thread\n🧹 2 message\(s\) deleted at once in <#c1>\.\n🗑️ .*\n> spam\n✏️ .*\n> old\nNow:\n> new$/);
+    assert.doesNotMatch(m, /SECRET|same/);
+    assert.deepEqual(sent[0][1].allowedMentions, { parse: [] });
+    assert.match(sent[1][1].content, /^📥 .*\(user\) joined\. Account created .*\n📤 .*left or was removed\.$/);
+    sent.length = 0;
+    for (let i = 0; i < 3; i++) sl.onDelete(client, msg('\n'.repeat(3000)), guilds);
+    await sl.flush(client);
+    assert(sent.length === 3 && sent.every((s) => s[1].content.length <= 2000)); // split to fit
+  }],
   ['unbans a user not in the server', async () => {
     const l = await run(`%ub ${ID.gone} appeal`);
     assert(l.includes(`unban ${ID.gone} (mod: appeal)`), l);
@@ -559,7 +638,12 @@ const cases = [
     assert.deepEqual(parseAutoActions(' 3 mute 10m\n\n5 MUTE 1h30m\n7 ban '), { rules: [
       { count: 3, action: 'timeout', ms: 600000, dur: '10m' }, { count: 5, action: 'timeout', ms: 5400000, dur: '1h30m' }, { count: 7, action: 'ban', ms: null, dur: undefined },
     ], errors: [] });
-    assert.deepEqual(parseAutoActions('3 mute\n4 kick 10m\n0 ban\nban 3\n2 kick').errors, ['3 mute', '4 kick 10m', '0 ban', 'ban 3']);
+    assert.deepEqual(parseAutoActions('3 mute\n4 kick 10m\n0 ban\nban 3\n2 kick\n5 ban 7d\n6 ban 5s').errors, ['3 mute', '4 kick 10m', '0 ban', 'ban 3', '6 ban 5s']);
+    const ban0 = guild.ban, bans = [];
+    guild.ban = async (id, o) => bans.push(o.banDurationSeconds); // an automatic temporary ban
+    try { done(await run(`%w ${ID.repeat} x`, ID.mod, null, 'c1', { autoActions: '1 ban 7d' }), /Automatically banned for 7d \(1 warnings\)/); } finally { guild.ban = ban0; }
+    assert.deepEqual(bans, [604800]);
+    await run(`%dw ${ID.repeat}`);
   }],
   ['automatic actions: run when a warning hits the exact count', async () => {
     const opts = { autoActions: '2 mute 10m\n3 kick' };
@@ -622,6 +706,22 @@ const cases = [
     assert.deepEqual((await p('%p 1', ID.user))[0], 'purge m1');
     for (const [c, re] of [['%p', /Usage/], ['%p 0', /Usage/], ['%p 1001', /Usage/], ['%p 5 nope', /don't understand `nope`/], ['%p 5 <#500000000000000009>', /can't find that channel/]]) replied(await p(c), re);
     assert.deepEqual(await run('%p 5', ID.user, null, 'c1'), ['deleted']); // no Manage Messages: silently deleted
+  }],
+  ['%p filters: files, links or "text", with a user, a channel or p!', async () => {
+    const [a, b, c] = ['m3', 'm1', 'm2'].map((id) => msgs.find((m) => m[0] === id)[1]);
+    Object.assign(a, { content: 'see HTTPS://x.example' }); Object.assign(b, { content: 'Free  Nitro free nitro', attachments: new Map([['1', {}]]) }); Object.assign(c, { content: 'hi', embeds: [{}] });
+    const p = (x) => run(x, ID.mod, null, 'c1');
+    try {
+      assert.deepEqual(await p('%p 5 links'), ['purge m3,m2', 'deleted', 'send: 🧹 Deleted 2 message(s) with links in <#c1>.']);
+      assert.equal((await p('%p 5 files'))[0], 'purge m1');
+      assert.equal((await p(`%p 1 <@${ID.user}> links`))[0], 'purge m2');
+      assert.deepEqual(await p('%p 5 "free nitro"'), ['purge m1', 'deleted', 'send: 🧹 Deleted 1 message(s) containing "free nitro" in <#c1>.']);
+      replied(await p('%p 5 links files'), /one filter at a time/);
+      members[ID.mod].permissions.add(P.Administrator);
+      assert.equal((await p('%p! files'))[0], 'purge m1');
+      replied(await p('%p! all "free nitro"'), /EVERY message containing "free nitro" in .*`%p! "free nitro" all confirm`/);
+      replied(await p('%p! all links'), /`%p! links all confirm`/);
+    } finally { members[ID.mod].permissions.delete(P.Administrator); for (const m of [a, b, c]) { delete m.content; delete m.attachments; delete m.embeds; } }
   }],
   ['%p: #channel and all (only channels normal members can see)', async () => {
     assert.deepEqual((await run('%p 1 <#500000000000000005>', ID.mod, null, 'c1'))[0], 'purge c5 m3');
