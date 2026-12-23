@@ -28,4 +28,5 @@ AGENTS.md
 
 # Live data and generated files
 roleadds.json
+timers.json
 yara-rules.yarc

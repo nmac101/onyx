@@ -26,6 +26,7 @@ process.env.ONYX_NAME_FILE = join(dir, 'usernames.json');
 process.env.ONYX_INSIGHT_FILE = join(dir, 'insights.json');
 process.env.ONYX_UNDO_FILE = join(dir, 'undo.json');
 process.env.ONYX_ROLEADD_FILE = join(dir, 'roleadds.json');
+process.env.ONYX_TIMER_FILE = join(dir, 'timers.json');
 process.env.ONYX_SCRIPT_FILE = join(dir, 'scripts.json');
 process.env.ONYX_SCRIPT_TIMEOUT_MS = '300';
 writeFileSync(process.env.ONYX_SCRIPT_FILE, JSON.stringify({ '200000000000000001': {
@@ -476,6 +477,91 @@ const cases = [
     for (let i = 0; i < 3; i++) sl.onDelete(client, msg('\n'.repeat(3000)), guilds);
     await sl.flush(client);
     assert(sent.length === 3 && sent.every((s) => s[1].content.length <= 2000)); // split to fit
+  }],
+  ['timers: %pause 10m, %pause! confirm 10m, %ra … 7d and %remind end by themselves, survive failures, and are cancelled by hand', async () => {
+    const tm = await import('./timers.js'), timers = () => { try { return JSON.parse(readFileSync(process.env.ONYX_TIMER_FILE)); } catch { return []; } };
+    const { isPaused } = await import('./pause.js');
+    const sent = [], client = { user: { id: ID.bot }, guilds: new Map([[guild.id, guild]]), channels: { send: async (id, t) => sent.push([id, t]) } };
+    const later = (min) => tm.runTimers(client, {}, Date.now() + min * 60e3), P1 = (c) => run(c, ID.mod, null, 'c1');
+    assert.match((await P1('%pause 10m')).at(-1), /paused: only staff.*unpauses by itself <t:\d+:R>/);
+    await later(9); assert(isPaused('c1'));
+    assert.match((await P1('%pause 1h')).at(-1), /Already paused; it now unpauses/); // sets a new end, doesn't unpause
+    await later(11); assert(isPaused('c1')); assert.equal(timers().length, 1);
+    await later(61); assert(!isPaused('c1')); assert.deepEqual([timers(), sent.pop()], [[], ['c1', '▶️ This channel is unpaused.']]);
+    await P1('%pause 10m'); await P1('%pause'); await P1('%pause'); // unpaused by hand, then paused for good
+    assert.deepEqual(timers(), []); await P1('%pause');
+    await P1('%pause! confirm 10m'); assert(isPaused(null, guild.id)); await later(11); assert(!isPaused(null, guild.id));
+    replied(await P1('%pause soon'), /Usage/);
+    replied(await P1('%pause! 10m'), /confirm/);
+
+    const r1 = { id: '300000000000000091', name: 'Trusted', position: 2 }, r2 = { id: '300000000000000092', name: 'Top 7d', position: 2 };
+    guild.roles.set(r1.id, r1).set(r2.id, r2);
+    const u = members[ID.user], saved = u.roles, ids = [];
+    u.roles = { get roleIds() { return ids; }, cache: [], add: async (id) => ids.push(id), remove: async (id) => ids.splice(ids.indexOf(id), 1) };
+    members[ID.mod].permissions.add(P.ManageRoles);
+    try {
+      done(await run(`%ra ${ID.user} trusted 7d`), /Gave \*\*Trusted\*\* to \*\*user\*\*; it ends <t:/);
+      const remove = u.roles.remove;
+      u.roles.remove = async () => { throw new Error('network'); };
+      await later(7 * 1440 + 1); assert.equal(timers().length, 1); // tried again later
+      u.roles.remove = async () => { throw new Error('no', { cause: { statusCode: 404 } }); };
+      const t0 = timers(); await later(7 * 1440 + 1); assert.deepEqual(timers(), []); // can't be done: dropped
+      writeFileSync(process.env.ONYX_TIMER_FILE, JSON.stringify(t0)); u.roles.remove = remove;
+      await later(7 * 1440 + 1); assert.deepEqual([ids, timers()], [[], []]);
+      assert.match((await run(`%l ${ID.user}`))[0], /lost <@&300000000000000091> by \*\*Temporary role ended\*\*/);
+      await run(`%ra ${ID.user} trusted 7d`); await run(`%rr ${ID.user} trusted`); await run(`%ra ${ID.user} trusted`); // now for good
+      assert.deepEqual(timers(), []); await run('%u');
+      await run(`%ra ${ID.user} trusted 7d`); await run('%u'); assert.deepEqual([ids, timers()], [[], []]);
+      done(await run(`%ra ${ID.user} top 7d`), /Gave \*\*Top 7d\*\* to \*\*user\*\*\.$/); // part of the name, not a length
+      assert.deepEqual(timers(), []);
+      replied(await run(`%ra ${ID.user} trusted 400d`), /a year at most/);
+    } finally { u.roles = saved; guild.roles.delete(r1.id); guild.roles.delete(r2.id); members[ID.mod].permissions.delete(P.ManageRoles); }
+
+    done(await run('%remind 2h check @everyone'), /^send: ⏰ I'll remind you <t:\d+:R>: check @everyone$/);
+    done(await run('%remind 1h first'), /first/);
+    assert.match((await run('%remind'))[0], /1\. .*: first\n2\. .*: check/); // soonest first
+    assert.match((await run('%remind', ID.mod2))[0], /no reminders/); // only your own
+    replied(await run('%remind cancel 9'), /Which one/);
+    done(await run('%remind cancel 1'), /cancelled: first/);
+    for (const c of ['%remind 2h', '%remind soon x', '%remind 400d x']) replied(await run(c), /Usage/);
+    sent.length = 0; await later(121);
+    assert.deepEqual(sent, [['c-general', { content: `⏰ <@${ID.mod}>, reminder: check @everyone`, allowedMentions: { users: [ID.mod] } }]]);
+    assert.deepEqual(timers(), []);
+  }],
+  ['%report: quietly tells staff (Notifications and the alert channel), and a command replying to the alert hits the reported member', async () => {
+    const nt = await import('./notify.js'), posts = [], list = () => nt.loadNotifications(guild.id).filter((n) => n.type === 'report');
+    nt.alerts.post = (g, t) => posts.push([g, t]);
+    const reported = { referencedMessage: { id: 'bad1', channelId: 'c1', author: { id: ID.user }, content: 'rude @everyone' } };
+    try {
+      let l = await run('%report being rude', ID.inv, null, 'c1', {}, reported);
+      assert.equal(l[0], 'deleted'); assert.match(l[1], /^dm inv: 🚩 Thanks/); assert.equal(l.length, 2);
+      assert.equal(list().at(-1).user, ID.user);
+      assert.match(posts[0][1], new RegExp(`^🔔 \\*\\*🚩 Reported by a member:\\*\\* <@${ID.user}> Reported by inv \\(${ID.inv}\\): being rude\\. Message: "rude @everyone" https://.*/channels/${guild.id}/c1/bad1$`));
+      l = await run('%report again', ID.inv, null, 'c1', {}, reported);
+      assert.match(l[1], /Wait 30 seconds/); assert.equal(posts.length, 1);
+      l = await run(`%report <@${ID.user}> dms`, ID.mod2); assert.match(l[1], /Thanks/); assert.match(posts[1][1], /: dms\. In <#c-general>\.$/);
+      assert.match((await run('%report', ID.repeat))[1], /Usage/);
+      assert.match((await run(`%report <@${ID.repeat}>`, ID.repeat))[1], /can't report yourself/);
+      assert.deepEqual(await run('%report x', ID.norole, null, 'c1', {}, reported), []);
+      l = await run('%t 1h rude', ID.mod, null, 'c1', {}, { referencedMessage: { author: { id: ID.bot }, content: posts[0][1], delete: async () => log.push('deleted alert') } });
+      assert(l.includes('timeout user 3600000ms (mod: rude)') && !l.includes('deleted alert'), l);
+      nt.notify(guild.id, { type: 'raid', user: ID.user, text: '10 members joined.' });
+      assert.doesNotMatch(posts.at(-1)[1], /<@/); // a raid names nobody, so a reply can't ban the last to join
+    } finally { nt.alerts.post = null; }
+  }],
+  ['new members: automatic roles, a welcome message, nothing for bots, no flood in a raid', async () => {
+    const { onWelcome } = await import('./welcome.js');
+    const sent = [], added = [], client = { user: { id: ID.bot }, channels: { send: async (id, t) => sent.push([id, t]) } };
+    const mk = (o = {}) => ({ id: ID.user, guild: { id: 'gw', name: 'Test $& Server', memberCount: 5 }, user: { username: 'zed', ...o }, roles: { add: async (id) => { if (id.endsWith('2')) throw new Error('too high'); added.push(id); } } });
+    const opts = { autoRoles: '300000000000000002,300000000000000001', welcomeChannel: 'w', welcomeMessage: 'Hi {user} {name}, {server} #{members} {nope}' };
+    await onWelcome(client, mk({ bot: true }), opts);
+    assert.deepEqual([sent, added], [[], []]);
+    await onWelcome(client, mk(), opts); // one role fails: the rest still happens
+    assert.deepEqual(added, ['300000000000000001']);
+    assert.deepEqual(sent, [['w', { content: `Hi <@${ID.user}> zed, Test $& Server #5 {nope}`, allowedMentions: { users: [ID.user] } }]]);
+    await onWelcome(client, mk(), {}); assert.equal(sent.length, 1); // not set up
+    for (let i = 0; i < 20; i++) await onWelcome(client, mk(), { welcomeChannel: 'w' });
+    assert.equal(sent.length, 10); assert.match(sent[1][1].content, /^Welcome to/);
   }],
   ['unbans a user not in the server', async () => {
     const l = await run(`%ub ${ID.gone} appeal`);

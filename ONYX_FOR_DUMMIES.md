@@ -67,17 +67,21 @@ You can point at someone in **3 ways**: `@user`, their **ID number**, or by **re
 | `%p 20 @user` | Deletes only **that person's** messages. |
 | `%p 20 links` | Deletes only messages with **links**. Also `files`, or a text in quotes: `%p 20 "free nitro"`. |
 | `%pause` | **Pause** this channel. Normal members can't talk. Type it again to un-pause. ⏸️ |
+| `%pause 10m` | Pause, and un-pause **by itself** after 10 minutes. Works for `%pause! confirm 10m` too. ⏲️ |
+| `%remind 2h check the appeal` | Onyx **reminds you** here later. `%remind` lists yours. ⏰ |
 | `%pause! confirm` | Pause **every** channel. Type it again to un-pause them all. 🛑 |
 | `%s 10s` | **Slowmode**: people must wait 10 seconds between messages here. Add a `#channel` to do another channel; `%s off` stops it. 🐢 |
 | `%s! 30s` | Slowmode in **every** channel everyone can see (`%s! off` to stop). |
 | `%u` | **Oops button.** Undoes your last action. Press again for the one before. ↩️ |
 | `%r @user` | Shows that person's **roles**. `%r trusted` shows info on a role, `%r` alone lists every role. 🎭 |
 | `%ra @user trusted` / `%rr @user trusted` | **Gives** / **takes** a role (also `%r a`, `%r r`, `%role add`, `%role remove`). |
+| `%ra @user trusted 7d` | Gives a role **for a while**. Onyx takes it back after 7 days. |
 | `%members trusted` | Lists **who has** a role. 👥 |
 | `%u @user` | Takes back the **newest** note, warning, timeout, ban, unban or role change on that person, whichever mod did it. Nothing to take back? It just lifts their timeout or ban. |
 | `%u @user 2 4` | Takes back **those** warnings (the numbers `%l` shows), and any automatic timeout or ban they caused. |
 | `%n @user note` | A **secret note** about someone. Only mods can see it. The person is never told. 🤫 |
 | `%l @user` | Shows someone's **history**: warnings and notes. 📜 |
+| `%report why` | **Any member** can reply to a bad message with this. Staff get told, quietly. 🚩 |
 | `%help` | Shows every command. ❓ |
 | 🎫 / `%tcc` / `%tcn` | Click 🎫 on a ticket panel to open a **support ticket** (anyone can, even with no role; send a panel from the website: Settings › Tickets). Inside it, `%tcc` closes it as solved and `%tcn` as not planned (also `%ticket close completed` / `%ticket close notplanned`); the person who opened it is told by DM, with the reason if you add one (`%tcc fixed, thank you`), and also when it closes by itself. The opener can also just type `%tc` (`%ticket close`). Staff with Moderate Members can open one with `%to` (or `%ticket open`). |
 

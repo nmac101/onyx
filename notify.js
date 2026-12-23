@@ -1,6 +1,6 @@
 // Notifications for the web UI: possible ban evasion, impersonation of staff, returning members with a history, raids.
 // Per community: { guildId: [{ type, user, other, text, at, read }] }, newest last, up to KEEP.
-import { PermissionFlags } from '@fluxerjs/core';
+import { PermissionFlags, parseUserMention } from '@fluxerjs/core';
 import { readJson as loadJson, writeJson } from './store.js';
 import { ACTION_FILE, parseDuration, WARN_FILE } from './bot.js';
 import { visibleTo } from './purge.js';
@@ -13,12 +13,34 @@ const REACT_MSGS = 10, REACT_MS = 60e3; // reactions on 10 different messages in
 
 export const loadNotifications = (guildId) => loadJson(NOTIFY_FILE)[guildId] ?? [];
 export const saveNotifications = (guildId, list) => writeJson(NOTIFY_FILE, { ...loadJson(NOTIFY_FILE), [guildId]: list.slice(-KEEP) }, 2);
+export const NOTIFY_TYPES = { report: '🚩 Reported by a member', ban_evasion: '🚫 Possible ban evasion', impersonation: '🎭 Possible impersonation', returning: '↩️ Returning member', raid: '🌊 Possible raid', reaction_spam: '😵 Reaction spam' };
+export const alerts = { post: null }; // (guildId, text): posts in the community's alert channel, set by startBot
 export function notify(guildId, n) {
+  // A raid names nobody: a command replying to its alert must not hit whoever happened to join last.
+  alerts.post?.(guildId, `🔔 **${NOTIFY_TYPES[n.type]}:** ${n.type === 'raid' ? '' : `<@${n.user}> `}${n.text}${n.other ? ` (looks like <@${n.other}>)` : ''}`.slice(0, 2000));
   saveNotifications(guildId, [...loadNotifications(guildId), { ...n, at: new Date().toISOString(), read: false }]);
 }
 
 /** How a user is shown: username#1234 (just the username if Fluxer gives no discriminator). */
 export const userTag = (u) => (u?.discriminator && u.discriminator !== '0' ? `${u.username}#${u.discriminator}` : u?.username);
+const lastReport = new Map(); // "guild:user" -> when, so one member can't flood staff
+/**
+ * %report [reason] as a reply, or %report <user> [reason]: tell staff (Notifications, and the alert channel). `replied`: the message
+ * reported, or null. Returns { text } (for the reporter's DMs) or { error }.
+ */
+export function reportCommand(message, replied, args, PREFIX) {
+  const guild = message.guild, typed = replied ? null : parseUserMention(args[0] ?? ''), user = replied?.author?.id ?? typed;
+  if (!user) return { error: `Usage: reply to a message with \`${PREFIX}report [reason]\`, or \`${PREFIX}report <user> [reason]\`.` };
+  if (user === message.author.id || replied?.author?.bot || user === message.client.user?.id) return { error: "❌ You can't report yourself or a bot." };
+  const key = `${guild.id}:${message.author.id}`, now = Date.now();
+  if (now - (lastReport.get(key) ?? 0) < 30e3) return { error: '❌ You just sent a report. Wait 30 seconds before the next one.' };
+  lastReport.set(key, now);
+  const reason = args.slice(typed ? 1 : 0).join(' ').slice(0, 500) || 'no reason given';
+  const link = `${message.client.instance?.endpoints?.webapp ?? 'https://web.fluxer.app'}/channels/${guild.id}/${replied?.channelId ?? message.channelId}/${replied?.id ?? message.id}`;
+  notify(guild.id, { type: 'report', user, text: `Reported by ${userTag(message.author)} (${message.author.id}): ${reason}.${replied ? ` Message: "${(replied.content || '(no text)').slice(0, 600)}" ${link}` : ` In <#${message.channelId}>.`}` });
+  return { text: `🚩 Thanks, your report was sent to the staff of **${guild.name}**.` };
+}
+
 /** A member's names: username, display name, nickname. */
 export const namesOf = (m) => [...new Set([m?.user?.username, m?.user?.globalName, m?.nick].filter(Boolean))];
 

@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { readJson, writeJson as saveJson } from './store.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { daily, summary } from './insights.js';
-import { loadNotifications, saveNotifications, userTag } from './notify.js';
+import { NOTIFY_TYPES, loadNotifications, saveNotifications, userTag } from './notify.js';
 import { limit } from './ratelimit.js';
 import { checkLua, customScripts, SCRIPT_FILE, SCRIPT_TIMEOUT_MS } from './scripts.js';
 import { badPunishScript, GIT_HOSTS_DEFAULT, parseKeys as vtKeys, PUNISH_DEFAULT } from './reposcan.js';
@@ -292,7 +292,7 @@ ${R().owner ? `<form method="post" action="/restart" onsubmit="return confirm('R
 <li><b>The reason</b> is optional. It is sent to the user by DM and saved in the server's audit log. Without one it reads "No reason provided".</li>
 <li><b>Who can use a command.</b> You need the permission shown in the middle column. A command from someone without it is deleted and gets no reply (the bot needs the Manage Messages permission to delete it).</li>
 <li><b>Who you can act on.</b> Only users whose highest role is below yours. Nobody can act on the server owner, on themselves or on the bot.</li>
-<li><b>Members with no role at all</b> are ignored, except closing their own ticket (<code>${p}tcc</code>, <code>${p}tcn</code>, <code>${p}tc</code>). Members with any role can use <code>${p}help</code> (lists the commands), the <a href="/custom">custom commands</a> and the <a href="/scripts">custom Lua</a> commands. Anyone, even with no role, can open a ticket (a private channel with staff) by clicking 🎫 on a ticket panel; <code>${p}open</code> needs Moderate Members. <code>${p}close</code> inside a ticket closes it, and staff can <code>${p}pin [new name]</code> it to move it to the pinned tickets category (see Settings › <a href="/tickets">Tickets</a>).</li>
+<li><b>Members with no role at all</b> are ignored, except closing their own ticket (<code>${p}tcc</code>, <code>${p}tcn</code>, <code>${p}tc</code>). Members with any role can use <code>${p}help</code> (lists the commands), <code>${p}report [reason]</code> as a reply to a message (or <code>${p}report &lt;user&gt; [reason]</code>) to tell staff about it (the command is deleted and the answer comes by DM), the <a href="/custom">custom commands</a> and the <a href="/scripts">custom Lua</a> commands. Anyone, even with no role, can open a ticket (a private channel with staff) by clicking 🎫 on a ticket panel; <code>${p}open</code> needs Moderate Members. <code>${p}close</code> inside a ticket closes it, and staff can <code>${p}pin [new name]</code> it to move it to the pinned tickets category (see Settings › <a href="/tickets">Tickets</a>).</li>
 <li><b>Other names.</b> Each command can also be typed with a longer name: ${Object.entries(LONG_NAMES).map(([l, s]) => `<code>${p}${l}</code> = <code>${p}${s}</code>`).join(', ')}.</li>
 <li><b>The prefix</b> is the <code>${p}</code> every command starts with. It can be changed under Settings › <a href="/settings">General</a>.</li></ul>
 <h2 id="actions">Actions</h2>
@@ -418,7 +418,7 @@ ${rows ? `<table><tr><th>Command</th><th>Response</th><th></th></tr>${rows}</tab
 ${dangerForm('/scripts-delete', 'name', name, 'Delete', 'Delete this script?')}</details>`).join('');
     const fn = (lua, usage, desc) => `<tr><td><code>${esc(lua)}(${esc(usage.split(' ').slice(/^mal \w+list/.test(usage) ? 2 : 1).join(', '))})</code></td><td>${esc(desc)}</td></tr>`;
     const cmds = [...Object.entries(COMMANDS).map(([, c]) => fn(c.lua, c.usage, c.desc.split(':')[0])),
-      fn(LUA_OTHER.help, 'help', 'Help'), fn(LUA_OTHER.to, 'to [user] [subject]', 'Open a ticket (with a member, if given)'), fn(LUA_OTHER.tc, 'tc', 'Close this ticket (opener only)'), fn(LUA_OTHER.tcc, 'tcc [reason]', 'Close this ticket as completed'), fn(LUA_OTHER.tcn, 'tcn [reason]', 'Close this ticket as not planned'), fn(LUA_OTHER.pin, 'pin [name]', 'Pin and rename this ticket')].join('');
+      fn(LUA_OTHER.help, 'help', 'Help'), fn(LUA_OTHER.to, 'to [user] [subject]', 'Open a ticket (with a member, if given)'), fn(LUA_OTHER.tc, 'tc', 'Close this ticket (opener only)'), fn(LUA_OTHER.tcc, 'tcc [reason]', 'Close this ticket as completed'), fn(LUA_OTHER.tcn, 'tcn [reason]', 'Close this ticket as not planned'), fn(LUA_OTHER.pin, 'pin [name]', 'Pin and rename this ticket'), fn(LUA_OTHER.report, 'report [user] [reason]', 'Report a member, or the message replied to, to staff')].join('');
     return `<p>A custom script is a command written in <a href="https://www.lua.org/manual/5.4/">Lua</a>. Example: a script named <code>hi</code> runs when someone types <code>${p}hi</code>. Any member with a role can run them, and each bot command a script uses checks the permissions of whoever typed it, exactly as if they had typed it themselves: a script can't let a member do what they otherwise couldn't.</p>
 <form method="post" action="/scripts-save" class="card">
 <label>Name: what is typed after <code>${p}</code>. Letters, digits, - and _ only. Using a name that already exists replaces that script.</label><input name="name" value="${esc(entries.some(([n]) => n === f.name) ? '' : f.name)}" required maxlength="32" pattern="[A-Za-z0-9_\-]+" autocomplete="off">
@@ -442,10 +442,11 @@ ${hint(`Each command function takes the command's arguments in order (see the <a
   },
   '/notifications': () => {
     const list = loadNotifications(R().gid);
-    const TYPES = { ban_evasion: '🚫 Possible ban evasion', impersonation: '🎭 Possible impersonation', returning: '↩️ Returning member', raid: '🌊 Possible raid', reaction_spam: '😵 Reaction spam' };
+    const TYPES = NOTIFY_TYPES;
     const rows = [...list].reverse().map((n) => `<tr data-t="${esc(n.type)}"${n.read ? '' : ' style="background:#2a2438"'}><td><time datetime="${esc(n.at)}">${esc(String(n.at).slice(0, 16).replace('T', ' '))} UTC</time>${n.read ? '' : ' <b>new</b>'}</td>
 <td>${TYPES[n.type] ?? esc(n.type)}</td><td>${who(n.user)}</td><td>${esc(n.text)}${n.other ? `<br><small>Looks like: ${who(n.other)}</small>` : ''}</td></tr>`).join('');
-    return `<p>Things worth a look, checked when someone joins, changes a name or reacts. They are only hints: nothing is done to anyone automatically.</p><ul>
+    return `<p>Things worth a look, checked when someone joins, changes a name or reacts. They are only hints: nothing is done to anyone automatically. To also get them in a staff channel, pick one under Settings › <a href="/moderation">Moderation</a>.</p><ul>
+<li><b>Reported by a member:</b> someone used <code>${pre()}report</code> on a message or a member.</li>
 <li><b>Possible ban evasion:</b> a name that looks like the name of someone banned here (bans from now on; older bans have no names saved).</li>
 <li><b>Possible impersonation:</b> a name that looks like the owner's, a bot's, or a staff member's (Moderate Members or Administrator, or the roles picked under Settings › Moderation). Look-alikes count: <code>M0d</code> = <code>mod</code>, <code>rn</code> = <code>m</code>, accents and symbols are ignored, and one letter may differ in names of 5+ letters.</li>
 <li><b>Returning member:</b> someone with warnings, timeouts, kicks or bans in the <a href="/history">history</a> joined again.</li>
@@ -538,6 +539,19 @@ ${hint('Pick a channel the moderators being watched can\'t delete or hide from t
 <label>Role to mention in the alert (optional)</label>
 ${picker('nukePing', roles(), f.nukePing ?? gc().nukePing, false, 'The owner')}
 ${hint('Mentioned at the start of the anti-nuke alert, so its members get notified; without one, the alert mentions the owner. Needs an alert channel above (a DM to the owner mentions nobody). The bot can only mention a role that is mentionable, unless it has the Mention @everyone, @here and All Roles permission.')}</fieldset>
+<fieldset><legend>Notifications and reports</legend>
+<label>Channel for notifications (optional)</label>
+${picker('alertChannel', channels(TEXT), f.alertChannel ?? gc().alertChannel, false, 'None (only on the Notifications page)')}
+${hint(`Everything on the <a href="/notifications">Notifications</a> page (possible ban evasion, impersonation, raids…) and members' <code>${pre()}report</code>s are posted there too. Pick a channel only staff can see. Reply to one with a command, such as <code>${pre()}t 1h spam</code>, and it applies to the member it names.`)}</fieldset>
+<fieldset><legend>New members</legend>
+<label>Roles to give everyone who joins (optional)</label>
+${picker('autoRoles', roles(), f.autoRoles ?? gc().autoRoles, true, 'None')}
+${hint('Each role must be below the bot\'s highest role, and the bot needs the Manage Roles permission. Bots get none. Anyone with a role can use the custom commands and scripts (unless you limit that under General), so with this on, everyone can.')}
+<label>Welcome channel (optional)</label>
+${picker('welcomeChannel', channels(TEXT), f.welcomeChannel ?? gc().welcomeChannel, false, 'None (no welcome message)')}
+<label>Welcome message</label>
+<textarea name="welcomeMessage" rows="3" maxlength="1500" placeholder="Welcome to **{server}**, {user}!">${esc(f.welcomeMessage ?? gc().welcomeMessage)}</textarea>
+${hint('<code>{user}</code> mentions them, <code>{name}</code> is their name, <code>{server}</code> this community\'s name and <code>{members}</code> how many members it has. Empty uses the standard message. When more than 10 people join within a minute, the rest get no message, so a raid can\'t flood the channel. Only for joins while the bot is online.')}</fieldset>
 <fieldset><legend>Server log</legend>
 <label>Channel for deleted and edited messages (optional)</label>
 ${picker('messageLog', channels(TEXT), f.messageLog ?? gc().messageLog, false, 'None (off)')}
@@ -835,7 +849,7 @@ async function serve(req, res) {
       if ('defaultTimeout' in f && f.defaultTimeout.trim() && !parseDuration(f.defaultTimeout.trim())) return fail('Default timeout must be a duration like 10m, 1h or 1h30m.');
       if (f.purgeRole?.trim() && !/^\d{15,}$/.test(f.purgeRole.trim())) return fail('Normal member role must be a role ID (digits), or blank.');
       if (f.nukeAlert?.trim() && !/^\d{15,}$/.test(f.nukeAlert.trim())) return fail('Anti-nuke alert channel must be a channel ID (digits), or blank.');
-      for (const [k, what] of [['messageLog', 'deleted and edited messages'], ['memberLog', 'members joining and leaving']]) if (f[k]?.trim() && !/^\d{15,}$/.test(f[k].trim())) return fail(`Channel for ${what} must be a channel ID (digits), or blank.`);
+      for (const [k, what] of [['alertChannel', 'notifications'], ['welcomeChannel', 'the welcome message'], ['messageLog', 'deleted and edited messages'], ['memberLog', 'members joining and leaving']]) if (f[k]?.trim() && !/^\d{15,}$/.test(f[k].trim())) return fail(`Channel for ${what} must be a channel ID (digits), or blank.`);
       if (f.nukePing?.trim() && !/^\d{15,}$/.test(f.nukePing.trim())) return fail('Anti-nuke role to mention must be a role ID (digits), or blank.');
       if ([...Object.values(LIMIT_KEYS), 'nukeWhitelist'].some((k) => k in f) && !mayEditNuke()) return fail('Only whitelisted admins can change the anti-nuke limits and whitelist.');
       if (f.nukeWhitelist?.trim() && !/^(\s*\d{15,}\s*)+$/.test(f.nukeWhitelist)) return fail('Anti-nuke whitelist: user IDs (digits) only, one per line.');
@@ -870,7 +884,7 @@ async function serve(req, res) {
       if (R().gid) {
         const g = (config.guilds[R().gid] ??= {});
         if (f.prefix?.trim()) g.prefix = f.prefix.trim();
-        for (const k of ['jtc', 'ticketCategory', 'ticketPinCategory', 'ticketTranscriptForum', 'ticketNewPrefix', 'ticketAnsweredPrefix', 'ticketCloseEmoji', 'ticketNotPlannedEmoji', 'ticketSilentClose', 'ticketIdleClose', 'kickBanMessages', 'autoActions', 'actionAliases', 'purgeRole', 'repoScanAlert', 'repoScanPing', 'repoScanMalicious', 'repoScanDangerous', 'repoScanIgnore', 'repoScanHosts', 'nukeAlert', 'nukePing', ...Object.values(LIMIT_KEYS), 'nukeWhitelist', 'inviteKeep', 'botRoles', 'roleGrants', 'impersonationRoles', 'commentChannels', 'commentSlowmode', 'commentLock', 'messageLog', 'memberLog']) if (k in f) g[k] = f[k].trim(); // only fields on the submitted page
+        for (const k of ['jtc', 'ticketCategory', 'ticketPinCategory', 'ticketTranscriptForum', 'ticketNewPrefix', 'ticketAnsweredPrefix', 'ticketCloseEmoji', 'ticketNotPlannedEmoji', 'ticketSilentClose', 'ticketIdleClose', 'kickBanMessages', 'autoActions', 'actionAliases', 'purgeRole', 'repoScanAlert', 'repoScanPing', 'repoScanMalicious', 'repoScanDangerous', 'repoScanIgnore', 'repoScanHosts', 'nukeAlert', 'nukePing', ...Object.values(LIMIT_KEYS), 'nukeWhitelist', 'inviteKeep', 'botRoles', 'roleGrants', 'impersonationRoles', 'commentChannels', 'commentSlowmode', 'commentLock', 'messageLog', 'memberLog', 'alertChannel', 'autoRoles', 'welcomeChannel', 'welcomeMessage']) if (k in f) g[k] = f[k].trim(); // only fields on the submitted page
         if (f.repoScanForm) g.repoScan = f.repoScan === 'on'; // a checkbox: absent when unticked
         if (f.ownLinksForm) g.ownLinks = f.ownLinks === 'on';
         if (f.automodIgnoreTicketsForm) g.automodIgnoreTickets = f.automodIgnoreTickets === 'on';

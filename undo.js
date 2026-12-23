@@ -9,6 +9,7 @@ import { isPaused, pauseCommand } from './pause.js';
 import { undoSlowmode } from './slowmode.js';
 import { removeViolation } from './violations.js';
 import { userTag } from './notify.js';
+import { cancelRoles } from './timers.js';
 
 // Saved to a file so %u works after a restart: { "guild:mod": [{ action, target, tag, at, auto, channel, paused }] }, up to MAX per mod.
 export const UNDO_FILE = process.env.ONYX_UNDO_FILE ?? new URL('./undo.json', import.meta.url);
@@ -17,7 +18,7 @@ const load = () => { const h = readJson(UNDO_FILE); for (const r of Object.value
 const save = (h) => writeJson(UNDO_FILE, h, 2);
 const MAX = 50;
 const UNDOABLE = ['n', 'w', 't', 'b', 'ub', 'ra', 'rr', 'rn'];
-const MARKS = ['u', 'dw', 'dn']; // recorded only so an edited command knows it can't be redone; %u skips them
+const MARKS = ['u', 'dw', 'dn', 'remind', 'report']; // recorded only so an edited command knows it can't be redone; %u skips them
 
 /** Remember an action for %u. */
 export function record(guildId, modId, rec) {
@@ -137,6 +138,7 @@ async function undoRecord(guild, rec, by, why, opts) {
       const m = await guild.members.resolve(rec.target);
       for (const id of rec.roles ?? [rec.role]) await (rec.action === 'ra' ? m.roles.remove(id) : m.roles.add(id)); // `role`: one, from before several
       if (rec.at) unlogAction(guild.id, rec.target, rec.at);
+      if (rec.action === 'ra') cancelRoles(guild.id, rec.target, rec.roles ?? [rec.role]);
       return { text: `↩️ ${rec.action === 'ra' ? 'Took' : 'Gave'} **${rec.roleName}** ${rec.action === 'ra' ? 'from' : 'back to'} ${who}.` };
     }
     case 'rn':

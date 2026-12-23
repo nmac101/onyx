@@ -1,7 +1,8 @@
 // %r: role info, a member's roles, or every role. %ra / %rr: give or take one or more roles.
 import { PermissionFlags, parseUserMention } from '@fluxerjs/core';
 import { noteRoles } from './roleadds.js';
-import { logAction } from './bot.js';
+import { logAction, parseDuration } from './bot.js';
+import { addTimer, cancelRoles, stamp, timerMs } from './timers.js';
 import { userTag } from './notify.js';
 
 const topPos = (m) => (m.guild.ownerId === m.id ? Infinity : Math.max(0, ...m.roles.cache.map((r) => r.position)));
@@ -81,7 +82,14 @@ export async function roleCommand(message, name, args, replied, mod, PREFIX, opt
   let targetId = parseUserMention(args[0] ?? '');
   if (targetId) args = args.slice(1);
   else if (!args.length || name !== 'r') targetId = replied?.author?.id ?? null;
-  const roleText = args.join(' ').trim();
+  let roleText = args.join(' ').trim(), until = null;
+  // %ra <user> <role> 7d: temporary, unless the length is part of a role's name.
+  const last = args.at(-1);
+  if (name === 'ra' && args.length > 1 && parseDuration(last) && !findRole(guild, roleText.split(',').at(-1).trim())) {
+    if (!timerMs(last)) return { error: '❌ A temporary role can last a year at most.' };
+    until = Date.now() + timerMs(last);
+    roleText = args.slice(0, -1).join(' ').trim();
+  }
 
   if (name === 'r' && !targetId) {
     if (!roleText) {
@@ -121,11 +129,15 @@ export async function roleCommand(message, name, args, replied, mod, PREFIX, opt
   const failed = errors.map((e) => `❌ ${e}`).join('\n');
   if (!roles.length) return { error: failed };
   for (const role of roles) await (name === 'ra' ? target.roles.add(role.id) : target.roles.remove(role.id));
-  if (name === 'ra') noteRoles(guild.id, targetId, roles.map((r) => r.id), mod.id); // for %l: who gave it
+  if (name === 'ra') {
+    noteRoles(guild.id, targetId, roles.map((r) => r.id), mod.id); // for %l: who gave it
+    cancelRoles(guild.id, targetId, roles.map((r) => r.id)); // given again: an earlier end no longer counts
+    if (until) addTimer({ type: 'role', guild: guild.id, at: until, user: targetId, roles: roles.map((r) => r.id) });
+  }
   const list = roles.map((r) => `**${r.name}**`).join(', '), roleName = roles.map((r) => r.name).join(', ');
   const at = logAction(guild.id, targetId, { action: name, roles: roles.map((r) => r.id), roleName, by: mod.id }); // for %l
   return {
-    text: `${name === 'ra' ? `✅ Gave ${list} to **${tag}**.` : `➖ Took ${list} from **${tag}**.`}${failed ? `\n${failed}` : ''}`.slice(0, 2000),
+    text: `${name === 'ra' ? `✅ Gave ${list} to **${tag}**${until ? `; it ends ${stamp(until)}` : ''}.` : `➖ Took ${list} from **${tag}**.`}${failed ? `\n${failed}` : ''}`.slice(0, 2000),
     rec: { action: name, target: targetId, tag, roles: roles.map((r) => r.id), roleName, at },
   };
 }

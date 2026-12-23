@@ -11,7 +11,7 @@ import { record, undoCommand, undoWarnings } from './undo.js';
 import { addViolation, countViolations } from './violations.js';
 import { checkAllNames, checkName, nameTracker, randomName, runAutomod } from './automod.js';
 import { checkPastes } from './pastes.js';
-import { banEvasion, checkMember, checkReaction, namesOf, userTag } from './notify.js';
+import { alerts, banEvasion, checkMember, checkReaction, namesOf, reportCommand, userTag } from './notify.js';
 import { modTime, onJoin, onLeave, onMessage, onModActivity, onPresence, POLL_MS, trackedStaff, userMessages } from './insights.js';
 import { handleNew, onEdit } from './edits.js';
 import { grantable, membersCommand, roleCommand } from './roles.js';
@@ -21,6 +21,8 @@ import { pruneInvites } from './invites.js';
 import { backfillRoles, onAuditRoles, roleGivers } from './roleadds.js';
 import { onReactionRole, parseReactionRoles } from './reactroles.js';
 import { onBulkDelete, onDelete, onEditLog, onMemberLog } from './serverlog.js';
+import { addTimer, cancelUnpause, remindCommand, runTimers, stamp, TICK_MS, timerMs } from './timers.js';
+import { onWelcome } from './welcome.js';
 
 export const WARN_FILE = process.env.ONYX_WARN_FILE ?? new URL('./warnings.json', import.meta.url);
 // Notes (%n): private to mods, shown on the Warnings page: { "guild:user": [{ text, by, at }] }.
@@ -44,13 +46,14 @@ export const COMMANDS = {
   u: { lua: 'undo', perm: 'ModerateMembers', usage: 'u [user] [number…]', desc: `Undo: reverses the last thing you did with the bot in this server (note, warn, timeout, ban, unban, rename, role change or pause). Use it again to reverse the one before that. With a user (or as a reply to a {p}l log), reverses the newest note, warn, timeout, ban, unban, rename or role change on them, by any mod. If there is none, it lifts their current timeout or ban. With one or more numbers after the user (e.g. {p}u @user 2 4), undoes those warnings, as numbered by {p}l. As a reply to an anti-nuke alert, gives back the roles it removed (only those below your highest role; needs Manage Roles). Kicks and purges can't be reversed.` },
   p: { lua: 'purge', perm: 'ManageMessages', usage: 'p <count> [@user] [#channel|all] [filter]', desc: `Purge: deletes the newest <count> messages (1 to 1000) in this channel. Add @user, or use it as a reply to them, to delete only that user's messages. Add a filter to delete only the newest <count> messages that match it, however old: files (messages with attachments), links (messages with a link or an embed) or "some text" in quotes (messages containing it, in any case). Add #channel to do it in another channel, or the word all to do it in every channel normal members can send messages in (<count> then applies to each channel).` },
   'p!': { lua: 'purge_all', perm: 'Administrator', usage: 'p! [@user] [#channel|all] [filter]', desc: `Purge everything: deletes every message in this channel. Add @user, or use it as a reply to them, to delete only that user's messages. Takes the same filters as {p}p. Add #channel for another channel, or the word all for every channel normal members can send messages in (read-only channels are left alone); with all, the bot first asks you to repeat the command with the word confirm.` },
-  pause: { lua: 'pause', perm: 'ManageChannels', usage: 'pause', desc: `Pause: stops normal members sending messages in this channel. Staff whose own role allows sending can still write. Use it again to unpause.` },
-  'pause!': { lua: 'pause_all', perm: 'ManageChannels', usage: 'pause! confirm', desc: `Pause all: pauses every channel normal members can see (the word confirm is required, so it isn't run by accident). Run it again to unpause just those (channels paused with {p}pause stay paused); each goes back to how it was.` },
+  pause: { lua: 'pause', perm: 'ManageChannels', usage: 'pause [10m]', desc: `Pause: stops normal members sending messages in this channel. Staff whose own role allows sending can still write. Use it again to unpause. With a length (for example 10m or 2h) it unpauses by itself after that time; on a channel that is already paused, that sets when it ends.` },
+  'pause!': { lua: 'pause_all', perm: 'ManageChannels', usage: 'pause! confirm [10m]', desc: `Pause all: pauses every channel normal members can see (the word confirm is required, so it isn't run by accident). Run it again to unpause just those (channels paused with {p}pause stay paused); each goes back to how it was. With a length, like {p}pause, it unpauses them by itself.` },
+  remind: { lua: 'remind', perm: 'ModerateMembers', usage: 'remind [when] [text]', desc: `Remind: mentions you in this channel after a while, for example {p}remind 2h check the appeal. With nothing, lists your reminders; {p}remind cancel <number> cancels one.` },
   s: { lua: 'slowmode', perm: 'ManageChannels', usage: 's <length|off> [#channel]', desc: `Slowmode: members must wait this long between messages in this channel, or in the #channel given. Write the length as a number and a unit: s (seconds), m (minutes) or h (hours), up to 6h, for example 10s or 1m30s; off (or 0) turns it off. With no length it shows the current slowmode. Staff with Manage Messages or Manage Channels don't have to wait.` },
   's!': { lua: 'slowmode_all', perm: 'ManageChannels', usage: 's! <length|off>', desc: `Slowmode all: the same in every text channel @everyone can see. Also {p}slowmode all <length|off>.` },
   r: { lua: 'roles', perm: 'ModerateMembers', usage: 'r [user|role]', desc: `Roles: with a user (or as a reply), lists their roles. With a role (its name, ID or @mention), shows its color, position and permissions. With nothing, lists every role in the server.` },
   members: { lua: 'role_members', perm: 'ModerateMembers', usage: 'members <role>', desc: `Role members: lists who has a role (its name, ID or @mention; the start of the name is enough if only one role matches), and how many they are.` },
-  ra: { lua: 'role_add', perm: 'ManageRoles', usage: 'ra <user> <role>[, <role>…]', desc: `Role add: gives the user one or more roles (each by name, ID or @mention; the start of the name is enough if only one role matches). Separate several with commas, or list mentions/IDs with spaces. Each role must be below your highest role and the bot's. Without Manage Roles, you can still give and take the roles a role grant (Settings › Moderation) allows your role. Also {p}r a and {p}role add.` },
+  ra: { lua: 'role_add', perm: 'ManageRoles', usage: 'ra <user> <role>[, <role>…] [7d]', desc: `Role add: gives the user one or more roles, for good or, with a length at the end (such as 12h or 7d), until that time has passed (each by name, ID or @mention; the start of the name is enough if only one role matches). Separate several with commas, or list mentions/IDs with spaces. Each role must be below your highest role and the bot's. Without Manage Roles, you can still give and take the roles a role grant (Settings › Moderation) allows your role. Also {p}r a and {p}role add.` },
   rr: { lua: 'role_remove', perm: 'ManageRoles', usage: 'rr <user> <role>[, <role>…]', desc: `Role remove: takes one or more roles from the user, like {p}ra. Also {p}r r and {p}role remove.` },
   rn: { lua: 'rename', perm: 'ManageNicknames', usage: 'rn <user> [new name]', desc: `Rename: changes the user's nickname in this server (up to 32 characters). The new name can use {rand} (a random name such as CleverOtter), {display} (their current display name) and {user} (their username), for example {display} (muted). With no new name, their nickname is removed. To also tell them why by DM, put the name in quotes and the reason after it: {p}rn @user "{rand}" Inappropriate name.` },
   rnd: { lua: 'random_rename', perm: 'ManageNicknames', usage: 'rnd <user> [reason]', desc: `Random name: changes the user's nickname to a random name such as CleverOtter, like {p}rn @user {rand}. With a reason, they are also told why by DM. {p}u puts their old nickname back.` },
@@ -62,7 +65,7 @@ export const COMMANDS = {
 };
 
 // The Lua functions of the commands that aren't in COMMANDS.
-export const LUA_OTHER = { help: 'help', to: 'open_ticket', tc: 'close_ticket', tcc: 'close_ticket_completed', tcn: 'close_ticket_not_planned', pin: 'pin_ticket' };
+export const LUA_OTHER = { help: 'help', to: 'open_ticket', tc: 'close_ticket', tcc: 'close_ticket_completed', tcn: 'close_ticket_not_planned', pin: 'pin_ticket', report: 'report' };
 export const BUILTIN = Object.keys(LUA_OTHER);
 
 // Other names for built-in commands: %warn = %w, %m = %t etc.
@@ -114,12 +117,11 @@ export const topRole = (m) => (m.guild.ownerId === m.id ? Infinity : Math.max(0,
 /** %help: built-in commands (with usage) and custom command names, for anyone with a role. */
 export function helpText(PREFIX, guildId) {
   // Compact (message limit 2000): usage + the short name before the description's ':'; details on the web UI Documentation page.
-  const names = {}; // command -> its other names
-  for (const [l, c] of Object.entries(LONG_NAMES)) (names[c] ??= []).push(PREFIX + l);
-  const lines = Object.entries(COMMANDS).map(([k, c]) => `\`${PREFIX}${c.usage}\` ${c.desc.split(':')[0]}${names[k] ? ` (also ${names[k].join(', ')})` : ''}`);
+  const lines = Object.values(COMMANDS).map((c) => `\`${PREFIX}${c.usage}\` ${c.desc.split(':')[0]}`);
   const custom = [...new Set([...Object.keys(customCommands(guildId)), ...Object.keys(customScripts(guildId))])].filter((k) => !Object.hasOwn(COMMANDS, k));
-  let text = `**Moderation** (needs the matching permission; reply to a message instead of giving <user>):\n${lines.join('\n')}
+  let text = `**Moderation** (needs the matching permission; reply to a message instead of giving <user>; long names such as ${PREFIX}warn and ${PREFIX}ban work too):\n${lines.join('\n')}
 **Tickets:** \`${PREFIX}to [user] [subject]\` (also ${PREFIX}ticket open; Moderate Members) opens a private channel with staff (and that user), as does 🎫 on a ticket panel (anyone); in it, \`${PREFIX}tcc [reason]\` (also ${PREFIX}ticket close completed) closes it as completed, \`${PREFIX}tcn [reason]\` (also ${PREFIX}ticket close notplanned) as not planned, DMing the opener (who can also use \`${PREFIX}tc\`); \`${PREFIX}pin [new name]\` (Moderate Members) pins and renames it. \`${PREFIX}help\` (also ${PREFIX}h) shows this.
+**Everyone:** \`${PREFIX}report [reason]\` as a reply tells staff about a message.
 Aliases: \`${PREFIX}as @user\` = \`${PREFIX}a s @user\`. Chain: \`;\`/\`&\` run both, \`&&\` if it worked, \`||\` if it failed. Add \`-s\` to run it silently, \`-dm\` for its result by DM. More: web UI › Documentation.`;
   if (custom.length) text += `\n**Custom:** ${custom.map((k) => `\`${PREFIX}${k}\``).join(', ')}`;
   return text.length > 2000 ? text.slice(0, 1997) + '...' : text; // message length limit
@@ -735,6 +737,16 @@ async function act(message, key, args, PREFIX, opts) {
   // commands, except closing their own ticket (opened from a panel). The owner always counts.
   if (!canUse(guild, mod, opts) && !(['tc', 'tcc', 'tcn'].includes(key) && isTicketOwner(message.channelId, mod.id))) return;
   if (key === 'help') return message.reply(helpText(PREFIX, guild.id));
+  if (key === 'report') { // for any member who can use the bot; quiet, so the reported member doesn't see it: the answer goes by DM
+    const ref = message.messageReference;
+    const reported = message.referencedMessage?.author ? message.referencedMessage : ref ? await message.client.channels.fetchMessage(ref.channelId, ref.messageId).catch(() => null) : null;
+    const r = reportCommand(message, reported, args, PREFIX);
+    record(guild.id, mod.id, { action: 'report', msg: message.id }); // marker only: an edit doesn't report again
+    await message.delete().catch(() => {});
+    message.chainNote?.(r.error ?? r.text);
+    if (!opts.silent) await message.author.createDM().then((c) => c.send(r.error ?? r.text)).catch(() => {});
+    return;
+  }
   if (['tc', 'tcc', 'tcn', 'pin'].includes(key)) return ticketCommand(key, message, args, mod, PREFIX, opts);
   if (key === 'to' && !opts.silent && !opts.toDm) { // nothing in the channel it's typed in; only errors go to the mod's DMs (closed DMs: dropped)
     const { reply, send } = message;
@@ -784,9 +796,9 @@ async function act(message, key, args, PREFIX, opts) {
     const log = replied;
     try { return await act(message, key, args, PREFIX, { ...opts, fromLog: true }); } finally { if (log.edit) await log.edit(await logPayload(guild, logged[1])).catch(() => {}); }
   }
-  // A reply to an alert (AutoMod, Malguard, anti-nuke, staff left): about the member it names, and the alert stays. %u keeps its own handling.
+  // A reply to an alert (AutoMod, Malguard, anti-nuke, staff left, notifications and reports): about the member it names, and the alert stays. %u keeps its own handling.
   const alerted = !logged && key !== 'u' && replied?.author?.id === message.client.user?.id
-    && replied.content?.match(/^(?:<@&\d+> )?(?:🛡️ AutoMod |🧪 \*\*Malguard|🚨 \*\*Anti-nuke|🚪 \*\*Staff left)[^\n]*?<@(\d+)>/u);
+    && replied.content?.match(/^(?:<@&\d+> )?(?:🛡️ AutoMod |🧪 \*\*Malguard|🚨 \*\*Anti-nuke|🚪 \*\*Staff left|🔔 \*\*)[^\n]*?<@(\d+)>/u);
   if (logged || alerted) replied = { author: { id: (logged || alerted)[1] }, delete: async () => {} };
   // In a ticket, no reply and no user typed: the command is about the ticket's opener (%ra verified, %w spam). Nothing to delete.
   const opener = !replied && !typedUser && !['p', 'p!'].includes(key) && (key === 'a' || Object.hasOwn(COMMANDS, key)) && ticketOwner(message.channelId);
@@ -848,8 +860,20 @@ async function act(message, key, args, PREFIX, opts) {
   }
   if (name === 'pause' || name === 'pause!') {
     if (name === 'pause!' && args[0]?.toLowerCase() !== 'confirm') return message.reply(`⚠️ This pauses (or unpauses) every channel normal members can see. Run \`${PREFIX}pause! confirm\` to go ahead.`);
+    const length = args[name === 'pause' ? 0 : 1], ms = timerMs(length);
+    if (length && !ms) return message.reply(`Usage: \`${PREFIX}${command.usage}\` (a year at most).`);
+    const paused = () => (name === 'pause' ? isPaused(message.channelId) : isPaused(null, guild.id)), at = Date.now() + ms;
+    const later = () => addTimer({ type: 'pause', guild: guild.id, at, name, channel: message.channelId });
+    if (ms && paused()) { // already paused: only set when it ends
+      cancelUnpause(guild.id, name, message.channelId);
+      later();
+      await message.delete().catch(() => {});
+      return message.send(`⏸️ Already paused; it now unpauses by itself ${stamp(at)}.`);
+    }
     const r = await pauseCommand(message, name, opts);
     if (r.error) return message.reply(r.error);
+    cancelUnpause(guild.id, name, message.channelId);
+    if (ms && paused()) { later(); r.text += ` It unpauses by itself ${stamp(at)}.`; }
     record(guild.id, mod.id, { action: name, msg: message.id, channel: message.channelId, paused: name === 'pause' ? isPaused(message.channelId) : isPaused(null, guild.id) });
     await message.delete().catch(() => {});
     return message.send(r.text);
@@ -887,6 +911,13 @@ async function act(message, key, args, PREFIX, opts) {
     record(guild.id, mod.id, { action: name, msg: message.id }); // marker only: an edit mustn't undo something else again
     await message.delete().catch(() => {});
     return message.send(r.text);
+  }
+  if (name === 'remind') {
+    const r = remindCommand(guild.id, message.channelId, mod.id, args, PREFIX);
+    if (r.error) return message.reply(r.error);
+    record(guild.id, mod.id, { action: name, msg: message.id }); // marker only: an edit doesn't add a second one
+    await message.send({ content: r.text, allowedMentions: { parse: [] } });
+    return message.delete().catch(() => {});
   }
   if (name === 'members') {
     const r = await membersCommand(guild, args.join(' '), PREFIX).catch((e) => ({ error: `❌ Failed: ${e.message}` }));
@@ -1091,6 +1122,7 @@ async function scriptCommand(message, name, code, args, PREFIX, opts) {
 export const status = { state: 'stopped', user: null, error: null };
 let client = null;
 let presenceTimer = null;
+let timerTimer = null; // timed pauses, temporary roles, reminders (timers.js)
 let ticketTimer = null, threadTimer = null; // close silent and idle tickets / lock quiet comment threads, every minute
 
 /** Channels and roles the bot can see, for the web UI pickers: { channels: [{ id, name, type, guild }], roles: [{ id, name, guild }] }. */
@@ -1344,6 +1376,13 @@ export async function startBot({ token, guilds = {} }) {
   const c = (client = new Client({ rest: { retries: 0 }, waitForGuilds: true }));
   clearInterval(ticketTimer);
   ticketTimer = setInterval(() => { if (client === c && status.state === 'online') closeIdleTickets(c, guilds).catch((e) => console.error(e)); }, 60e3);
+  clearInterval(timerTimer);
+  timerTimer = setInterval(() => { if (client === c && status.state === 'online') runTimers(c, guilds).catch((e) => console.error(e)); }, TICK_MS);
+  // Notifications and reports, also in the staff channel picked in Settings › Moderation. No pings: they quote members.
+  alerts.post = (guildId, content) => {
+    const ch = guilds[guildId]?.alertChannel;
+    if (ch) c.channels.send(ch, { content, allowedMentions: { parse: [] } }).catch((e) => console.error(`notification alert: ${e.message}`));
+  };
   clearInterval(threadTimer);
   threadTimer = setInterval(() => { if (client === c && status.state === 'online') lockIdleThreads(c, guilds).catch((e) => console.error(`comment threads: ${e.message}`)); }, 60e3);
   gate(c.rest);
@@ -1378,6 +1417,7 @@ export async function startBot({ token, guilds = {} }) {
   c.on(Events.VoiceStateUpdate, (s) => onVoiceState(c, s, hubs).catch((e) => console.error(e)));
   c.on(Events.GuildMemberAdd, (m) => onJoin(m.guild.id));
   c.on(Events.GuildMemberAdd, (m) => onMemberLog(c, m, true, guilds));
+  c.on(Events.GuildMemberAdd, (m) => onWelcome(c, m, guilds[m.guild.id]).catch((e) => console.error(`welcome: ${e.message}`)));
   c.on(Events.GuildMemberRemove, (m) => onMemberLog(c, m, false, guilds));
   c.on(Events.MessageDelete, (m) => onDelete(c, m, guilds));
   c.on(Events.MessageDeleteBulk, (p) => onBulkDelete(c, p, guilds));
