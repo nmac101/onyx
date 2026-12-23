@@ -25,3 +25,7 @@ deploy.sh
 AGENTS.md
 *.tmp
 *.corrupt-*
+
+# Live data and generated files
+roleadds.json
+yara-rules.yarc

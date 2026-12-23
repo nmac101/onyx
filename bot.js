@@ -2,22 +2,24 @@ import { Client, EmbedBuilder, Events, PermissionFlags, parseUserMention } from 
 import { readJson as loadJson, writeJson } from './store.js';
 import { cleanup, onVoiceState, onVoiceSync, parseHubs } from './voice.js';
 import { closeIdleTickets, isTicketOwner, ticketOwner, noteTicketReply, onTicketReaction, ticketCommand, TICKET_EMOJI } from './tickets.js';
-import { notePost, purge, purgeCommand } from './purge.js';
+import { notePost, purge, purgeCommand, visibleTo } from './purge.js';
 import { gate } from './ratelimit.js';
-import { checkRepos, ghCheckCommand, ghWhitelistCommand } from './reposcan.js';
+import { checkRepos, malCommand, malListCommand } from './reposcan.js';
 import { isPaused, pauseCommand } from './pause.js';
 import { parseSlow, slowmodeCommand } from './slowmode.js';
-import { record, undoCommand } from './undo.js';
+import { record, undoCommand, undoWarnings } from './undo.js';
 import { addViolation, countViolations } from './violations.js';
 import { checkAllNames, checkName, nameTracker, randomName, runAutomod } from './automod.js';
-import { checkMember, checkReaction, namesOf } from './notify.js';
-import { onJoin, onLeave, onMessage } from './insights.js';
+import { checkPastes } from './pastes.js';
+import { banEvasion, checkMember, checkReaction, namesOf, userTag } from './notify.js';
+import { modTime, onJoin, onLeave, onMessage, onModActivity, onPresence, POLL_MS, trackedStaff, userMessages } from './insights.js';
 import { handleNew, onEdit } from './edits.js';
 import { grantable, roleCommand } from './roles.js';
-import { AUDIT_KINDS, noteAction } from './watchdog.js';
+import { AUDIT_KINDS, noteAction, parseAlert, POWER } from './watchdog.js';
 import { customScripts, runLua, SCRIPT_TIMEOUT_MS } from './scripts.js';
 import { pruneInvites } from './invites.js';
 import { backfillRoles, onAuditRoles, roleGivers } from './roleadds.js';
+import { onReactionRole, parseReactionRoles } from './reactroles.js';
 
 export const WARN_FILE = process.env.ONYX_WARN_FILE ?? new URL('./warnings.json', import.meta.url);
 // Notes (%n): private to mods, shown on the Warnings page: { "guild:user": [{ text, by, at }] }.
@@ -29,7 +31,7 @@ export const CUSTOM_FILE = process.env.ONYX_CUSTOM_FILE ?? new URL('./commands.j
 // command -> its Lua function in custom scripts, required permission (a PermissionFlags name), usage, description.
 // Also shown on the web UI's Documentation and Custom Lua pages. Every command needs a `lua` name (see AGENTS.md).
 export const COMMANDS = {
-  l: { lua: 'log', perm: 'ModerateMembers', usage: 'l <user>', desc: `Log: shows the user's warnings, timeouts, kicks, bans, unbans (from commands, AutoMod and automatic actions) and private notes in the current channel. In a ticket, {p}l alone shows the ticket's opener. Everyone in that channel can read them, so use a staff channel.` },
+  l: { lua: 'log', perm: 'ModerateMembers', usage: 'l <user>', desc: `Log: shows the user's warnings, timeouts, kicks, bans, unbans, role changes (from commands, AutoMod, automatic actions and Fluxer itself) and private notes in the current channel. In a ticket, {p}l alone shows the ticket's opener. Everyone in that channel can read them, so use a staff channel. Reply to that log with a command (e.g. {p}w spam) to act on the user; the log is then updated to show it.` },
   n: { lua: 'note', perm: 'ModerateMembers', usage: 'n <user> <note>', desc: `Note: saves a private note about the user. Only moderators can read it, with {p}l or on the Moderation history page. The user is not told, and your command is deleted so nothing shows in the channel.` },
   dn: { lua: 'delnote', perm: 'ModerateMembers', usage: 'dn <user> [number]', desc: `Delete note: deletes the user's private note with that number (as numbered by {p}l), or all their notes in this server if no number is given. It can't be undone.` },
   w: { lua: 'warn', perm: 'ModerateMembers', usage: 'w <user> [reason]', desc: `Warn: sends the user a warning by DM and records it. If you use it as a reply to one of their messages, that message is deleted too. Reaching a set number of warnings can trigger an automatic timeout, kick or ban (Settings › Moderation).` },
@@ -38,7 +40,7 @@ export const COMMANDS = {
   b: { lua: 'ban', perm: 'BanMembers', usage: 'b <user> [reason]', desc: `Ban: removes the user and stops them joining again, tells them by DM, and deletes the messages they sent in the last 2 hours. Also works on someone who has already left.` },
   dw: { lua: 'delwarn', perm: 'ModerateMembers', usage: 'dw <user> [number]', desc: `Delete warning: deletes the user's warning with that number (as numbered by {p}l), or all their warnings in this server if no number is given. Their warning count goes down, so later warnings trigger automatic actions again (Settings › Moderation). It can't be undone.` },
   ub: { lua: 'unban', perm: 'BanMembers', usage: 'ub <user> [reason]', desc: `Unban: removes the ban, so the user can join again.` },
-  u: { lua: 'undo', perm: 'ModerateMembers', usage: 'u [user]', desc: `Undo: reverses the last thing you did with the bot in this server (note, warn, timeout, ban, unban, rename, role change or pause). Use it again to reverse the one before that. With a user, reverses the newest note, warn, timeout, ban, unban, rename or role change on them, by any mod. If there is none, it lifts their current timeout or ban. Kicks and purges can't be reversed.` },
+  u: { lua: 'undo', perm: 'ModerateMembers', usage: 'u [user] [number…]', desc: `Undo: reverses the last thing you did with the bot in this server (note, warn, timeout, ban, unban, rename, role change or pause). Use it again to reverse the one before that. With a user (or as a reply to a {p}l log), reverses the newest note, warn, timeout, ban, unban, rename or role change on them, by any mod. If there is none, it lifts their current timeout or ban. With one or more numbers after the user (e.g. {p}u @user 2 4), undoes those warnings, as numbered by {p}l. As a reply to an anti-nuke alert, gives back the roles it removed (only those below your highest role; needs Manage Roles). Kicks and purges can't be reversed.` },
   p: { lua: 'purge', perm: 'ManageMessages', usage: 'p <count> [@user] [#channel|all]', desc: `Purge: deletes the newest <count> messages (1 to 1000) in this channel. Add @user, or use it as a reply to them, to delete only that user's messages. Add #channel to do it in another channel, or the word all to do it in every channel normal members can send messages in (<count> then applies to each channel).` },
   'p!': { lua: 'purge_all', perm: 'Administrator', usage: 'p! [@user] [#channel|all]', desc: `Purge everything: deletes every message in this channel. Add @user, or use it as a reply to them, to delete only that user's messages. Add #channel for another channel, or the word all for every channel normal members can send messages in (read-only channels are left alone); with all, the bot first asks you to repeat the command with the word confirm.` },
   pause: { lua: 'pause', perm: 'ManageChannels', usage: 'pause', desc: `Pause: stops normal members sending messages in this channel. Staff whose own role allows sending can still write. Use it again to unpause.` },
@@ -49,18 +51,20 @@ export const COMMANDS = {
   ra: { lua: 'role_add', perm: 'ManageRoles', usage: 'ra <user> <role>[, <role>…]', desc: `Role add: gives the user one or more roles (each by name, ID or @mention; the start of the name is enough if only one role matches). Separate several with commas, or list mentions/IDs with spaces. Each role must be below your highest role and the bot's. Without Manage Roles, you can still give and take the roles a role grant (Settings › Moderation) allows your role. Also {p}r a and {p}role add.` },
   rr: { lua: 'role_remove', perm: 'ManageRoles', usage: 'rr <user> <role>[, <role>…]', desc: `Role remove: takes one or more roles from the user, like {p}ra. Also {p}r r and {p}role remove.` },
   rn: { lua: 'rename', perm: 'ManageNicknames', usage: 'rn <user> [new name]', desc: `Rename: changes the user's nickname in this server (up to 32 characters). The new name can use {rand} (a random name such as CleverOtter), {display} (their current display name) and {user} (their username), for example {display} (muted). With no new name, their nickname is removed. To also tell them why by DM, put the name in quotes and the reason after it: {p}rn @user "{rand}" Inappropriate name.` },
-  gh: { lua: 'gh_check', perm: 'ModerateMembers', usage: 'gh check <github.com/owner/repo> [-f]', desc: `GitHub malware check: scans the repo's executables and scripts (default branch and latest release) on VirusTotal, like the repo scan does, and shows its stars, forks, dates and every file an engine flags. Nobody is punished. Needs the VirusTotal API key (Settings › Moderation); a new repo can take a few minutes, and results are reused for 24 hours; add -f (--force) to scan again anyway.` },
-  ghw: { lua: 'gh_whitelist', perm: 'ModerateMembers', usage: 'gh whitelist [github.com/owner/repo]', desc: `GitHub whitelist: adds the repo to this server's whitelist, so the repo scan never checks or punishes links to it; run it again to remove it. With no repo, lists the whitelist. Also {p}ghw.` },
+  rnd: { lua: 'random_rename', perm: 'ManageNicknames', usage: 'rnd <user> [reason]', desc: `Random name: changes the user's nickname to a random name such as CleverOtter, like {p}rn @user {rand}. With a reason, they are also told why by DM. {p}u puts their old nickname back.` },
+  mal: { lua: 'malware_scan', perm: 'ModerateMembers', usage: 'mal <repo or .zip link> [-f]', desc: `Onyx Malguard check: scans the executables and scripts in a GitHub repo (default branch and latest release, with its stars, forks and dates), a Codeberg repo or one on another listed Git instance (Settings › Moderation; default branch and latest release), any other Git repo (an https link, e.g. GitLab), a Radicle repo (rad:z… or a link to one) or a ZIP file (a link, or attach one or reply to a message with one) with ClamAV, YARA and VirusTotal, like Malguard does automatically, and shows every file flagged. Nobody is punished. Needs the VirusTotal API key (Settings › Moderation); a new repo can take a few minutes. GitHub, Codeberg and Radicle results are reused for 24 hours; add -f (--force) to scan again anyway.` },
+  malw: { lua: 'malware_whitelist', perm: 'ModerateMembers', usage: 'mal whitelist [repo|sha256]', desc: `Malguard whitelist: adds a GitHub repo (github.com/owner/repo) to this server's whitelist, so Malguard never checks or punishes links to it, or a file's SHA-256 hash, so Malguard and {p}mal count that file as clean wherever it turns up (a false positive); run it again to remove it. With nothing, lists the whitelist. Also {p}malw.` },
+  malb: { lua: 'malware_blacklist', perm: 'ModerateMembers', usage: 'mal blacklist [repo|sha256]', desc: `Malguard blacklist: adds a GitHub repo (github.com/owner/repo) or a file's SHA-256 hash to this server's blacklist. Messages that link the repo or attach the file (executables and scripts) are deleted, even if Malguard is off; with Malguard on, so are links to repos that contain the file. The author is told by DM and staff are alerted, but nobody is timed out or otherwise punished. Staff are exempt. Run it again to remove it. With nothing, lists the blacklist. Also {p}malb.` },
   // %a is rewritten to the alias's command in handle() before this table is used, so its perm here is only for display.
   a: { lua: 'alias', perm: 'ModerateMembers', usage: 'a <user> <alias> [note]', desc: `Alias: an alias is a short name for an action and its reason, set under Settings › Aliases. Example: if s means "timeout 10m Spamming", then {p}a @user s times the user out for 10 minutes for Spamming. The user and the alias can be in either order, and anything typed after them is added to the reason. You need the permission of the action the alias runs. Short form: {p}as @user.` },
 };
 
 // The Lua functions of the commands that aren't in COMMANDS.
-export const LUA_OTHER = { help: 'help', open: 'open_ticket', close: 'close_ticket', pin: 'pin_ticket' };
+export const LUA_OTHER = { help: 'help', to: 'open_ticket', tc: 'close_ticket', tcc: 'close_ticket_completed', tcn: 'close_ticket_not_planned', pin: 'pin_ticket' };
 export const BUILTIN = Object.keys(LUA_OTHER);
 
 // Other names for built-in commands: %warn = %w, %m = %t etc.
-export const LONG_NAMES = { action: 'a', warn: 'w', note: 'n', log: 'l', history: 'l', kick: 'k', ban: 'b', timeout: 't', mute: 't', m: 't', unban: 'ub', delwarn: 'dw', delnote: 'dn', undo: 'u', purge: 'p', 'purge!': 'p!', c: 'close', slowmode: 's', 'slowmode!': 's!', role: 'r', roles: 'r', rename: 'rn', ren: 'rn', nick: 'rn', h: 'help' };
+export const LONG_NAMES = { action: 'a', warn: 'w', note: 'n', log: 'l', history: 'l', kick: 'k', ban: 'b', timeout: 't', mute: 't', m: 't', unban: 'ub', delwarn: 'dw', delnote: 'dn', undo: 'u', purge: 'p', 'purge!': 'p!', slowmode: 's', 'slowmode!': 's!', role: 'r', roles: 'r', rename: 'rn', ren: 'rn', nick: 'rn', randomize: 'rnd', h: 'help' };
 
 /** A nickname from a template: {rand} a random name (CleverOtter), {display} their display name, {user} their username. */
 export const nickFrom = (template, member) => String(template ?? '')
@@ -97,7 +101,7 @@ export function parseArgs(args, replyAuthorId, needsDuration) {
 const loadWarns = () => loadJson(WARN_FILE);
 const saveWarns = (w) => writeJson(WARN_FILE, w, 2);
 
-const topRole = (m) => (m.guild.ownerId === m.id ? Infinity : Math.max(0, ...m.roles.cache.map((r) => r.position)));
+export const topRole = (m) => (m.guild.ownerId === m.id ? Infinity : Math.max(0, ...m.roles.cache.map((r) => r.position)));
 
 /** %help: built-in commands (with usage) and custom command names, for anyone with a role. */
 export function helpText(PREFIX, guildId) {
@@ -107,8 +111,8 @@ export function helpText(PREFIX, guildId) {
   const lines = Object.entries(COMMANDS).map(([k, c]) => `\`${PREFIX}${c.usage}\` ${c.desc.split(':')[0]}${names[k] ? ` (also ${names[k].join(', ')})` : ''}`);
   const custom = [...new Set([...Object.keys(customCommands(guildId)), ...Object.keys(customScripts(guildId))])].filter((k) => !Object.hasOwn(COMMANDS, k));
   let text = `**Moderation** (needs the matching permission; reply to a message instead of giving <user>):\n${lines.join('\n')}
-**Tickets:** \`${PREFIX}open [subject]\` (Manage Channels) opens a private channel with staff, as does 🎫 on a ticket panel (anyone); \`${PREFIX}close [reason]\` (also ${PREFIX}c) in it closes it and DMs the reason to the opener; \`${PREFIX}pin [new name]\` in it (Moderate Members) moves it to the pinned tickets category and renames it. \`${PREFIX}help\` (also ${PREFIX}h) shows this.
-Aliases: \`${PREFIX}as @user\` = \`${PREFIX}a s @user\`. Chain: \`;\`/\`&\` run both, \`&&\` if it worked, \`||\` if it failed. Add \`-s\` to run a command silently, or \`-dm\` to get its result by DM. Full details: the Documentation page of the web UI.`;
+**Tickets:** \`${PREFIX}to [user] [subject]\` (also ${PREFIX}ticket open; Moderate Members) opens a private channel with staff (and that user, if given), as does 🎫 on a ticket panel (anyone); in it, \`${PREFIX}tcc [reason]\` (also ${PREFIX}ticket close completed) closes it as completed and \`${PREFIX}tcn [reason]\` (also ${PREFIX}ticket close notplanned) as not planned, DMing the opener (the opener can also just \`${PREFIX}tc\`, also ${PREFIX}ticket close); \`${PREFIX}pin [new name]\` in it (Moderate Members) moves it to the pinned tickets category and renames it. \`${PREFIX}help\` (also ${PREFIX}h) shows this.
+Aliases: \`${PREFIX}as @user\` = \`${PREFIX}a s @user\`. Chain: \`;\`/\`&\` run both, \`&&\` if it worked, \`||\` if it failed. Add \`-s\` to run it silently, \`-dm\` for its result by DM. More: web UI › Documentation.`;
   if (custom.length) text += `\n**Custom:** ${custom.map((k) => `\`${PREFIX}${k}\``).join(', ')}`;
   return text.length > 2000 ? text.slice(0, 1997) + '...' : text; // message length limit
 }
@@ -138,7 +142,8 @@ export function parseAutoActions(text) {
   return { rules, errors };
 }
 
-// Timeouts, kicks, bans and unbans, for %l: { "guild:user": [{ action: 't'|'k'|'b'|'ub'|'ut', dur, reason, by, at }] }. 'ut': timeout removed in Fluxer.
+// Timeouts, kicks, bans, unbans and role changes, for %l: { "guild:user": [{ action: 't'|'k'|'b'|'ub'|'ut'|'ra'|'rr', dur, roles, reason, by, at }] }.
+// 'ut': timeout removed in Fluxer. 'ra' / 'rr': roles (IDs) given / taken, with no reason.
 // Warnings and notes are in their own files.
 export const ACTION_FILE = process.env.ONYX_ACTION_FILE ?? new URL('./actions.json', import.meta.url);
 /** Log an action for %l; returns its `at`, which unlogAction (undo) uses to find it. */
@@ -150,9 +155,17 @@ export function logAction(guildId, userId, entry) {
 }
 // The largest unit that fits, rounded: 3599000 -> 1h (the audit log entry arrives a moment after the timeout starts).
 const shortDur = (ms) => { const [u, n] = Object.entries(UNITS).reverse().find(([, n]) => ms >= n * 0.99) ?? ['s', 1e3]; return `${Math.max(1, Math.round(ms / n))}${u}`; };
-/** Log timeouts, kicks, bans and unbans done outside Onyx (Fluxer's own UI, other bots) from an audit log entry. Onyx logs its own where they happen. */
+/** Log timeouts, kicks, bans, unbans and role changes done outside Onyx (Fluxer's own UI, other bots) from an audit log entry. Onyx logs its own where they happen. */
 export function logAudit(e, guild, client) {
   if (!e.userId || !e.targetId || e.userId === client.user?.id) return;
+  if (e.actionType === 25) { // member role update
+    const c = e.changes?.find((x) => x.key === 'roles'), old = c?.oldValue ?? [], now = Array.isArray(c?.newValue) ? c.newValue : null;
+    if (!now) return;
+    for (const [action, roles] of [['ra', now.filter((r) => !old.includes(r))], ['rr', old.filter((r) => !now.includes(r))]]) {
+      if (roles.length) logAction(guild.id, e.targetId, { action, roles, roleName: roles.map((r) => guild.roles?.get?.(r)?.name ?? r).join(', '), by: e.userId });
+    }
+    return;
+  }
   let entry = { 20: { action: 'k' }, 22: { action: 'b' }, 23: { action: 'ub' } }[e.actionType];
   if (e.actionType === 24) {
     const c = e.changes?.find((x) => x.key === 'communication_disabled_until');
@@ -165,6 +178,13 @@ export function logAudit(e, guild, client) {
   const names = m ? namesOf(m) : [...new Set([u?.username, u?.globalName].filter(Boolean))]; // for ban evasion checks
   logAction(guild.id, e.targetId, { ...entry, reason: e.reason || 'No reason provided', by: e.userId, ...(entry.action === 'b' && { names }) });
 }
+/** A member with a staff role (a moderation/admin permission, as anti-nuke counts them) left or was removed: say so in the anti-nuke alert channel (Action Required). */
+export async function staffLeft(member, client, opts) {
+  const roles = (member.roles?.roleIds ?? []).map((id) => member.guild.roles?.get?.(id)).filter((r) => r && BigInt(r.permissions?.bitfield ?? 0) & POWER);
+  if (!roles.length || !opts.nukeAlert) return; // shortcut: a member missing from the cache arrives without roles and isn't reported
+  const content = `🚪 **Staff left:** <@${member.id}> (${userTag(member.user) ?? member.id}) left or was removed from the server. They had: ${roles.map((r) => `**${r.name}**`).join(', ')}.`;
+  await client.channels.send(opts.nukeAlert, { content, allowedMentions: { parse: [] } }).catch((e) => console.error(`staff left alert: ${e.message}`));
+}
 export function unlogAction(guildId, userId, at) {
   const all = loadJson(ACTION_FILE), key = `${guildId}:${userId}`;
   const list = (all[key] ?? []).filter((a) => a.at !== at);
@@ -173,10 +193,10 @@ export function unlogAction(guildId, userId, at) {
 }
 
 /** Run an automatic action after a warning; returns { text to append to the warn message, applied action or undefined, at (its log entry) }. */
-async function autoAction(rule, { target, targetId, guild, dm, by }) {
+async function autoAction(rule, { target, targetId, guild, dm, by, via }) {
   const why = `Automatic: ${rule.count} warnings`;
   const names = namesOf(target); // before acting: the library forgets a kicked/banned user
-  const log = (action) => logAction(guild.id, targetId, { action, dur: rule.dur ?? null, reason: why, by, names });
+  const log = (action) => logAction(guild.id, targetId, { action, dur: rule.dur ?? null, reason: why, by, names, via: `Automatic: ${rule.count} warnings${via ? ` (${via})` : ''}` });
   const able = { timeout: target.moderatable, kick: target.kickable, ban: target.bannable }[rule.action];
   if (!able) return { text: `\n❌ Couldn't apply the automatic ${rule.action} (check my permissions/role position).` };
   try {
@@ -201,15 +221,15 @@ async function autoAction(rule, { target, targetId, guild, dm, by }) {
 }
 
 /** Log a warning, DM the user and run the automatic action it reaches (Settings › Moderation). Used by %w and AutoMod. */
-export async function warnMember({ guild, target, targetId, reason, by, dm, autoActions }) {
+export async function warnMember({ guild, target, targetId, reason, by, dm, autoActions, via }) {
   const warns = loadWarns();
   const list = (warns[`${guild.id}:${targetId}`] ??= []);
   const at = new Date().toISOString();
-  list.push({ reason, by, at });
+  list.push({ reason, by, at, ...(via && { via }) }); // via: what did it when by is Onyx ("AutoMod: <rule>", "Malguard")
   saveWarns(warns);
   await dm(`⚠️ You were warned in **${guild.name}**: ${reason}`);
   const rule = parseAutoActions(autoActions).rules.find((r) => r.count === list.length);
-  return { at, count: list.length, auto: rule ? await autoAction(rule, { target, targetId, guild, dm, by }) : {} };
+  return { at, count: list.length, auto: rule ? await autoAction(rule, { target, targetId, guild, dm, by, via }) : {} };
 }
 
 const ACTION_KEYS = { warn: 'w', timeout: 't', mute: 't', kick: 'k', ban: 'b', rename: 'rn' };
@@ -266,14 +286,14 @@ export function aliasesFromRows(names, scripts) {
 
 /**
  * For an escalating alias (has steps or expires): the step for this user's next violation.
- * Returns { action, dur, nick, n, violation } or null when the alias doesn't escalate.
+ * Returns { action, dur, nick, n, tag: "(n/steps)", violation } or null when the alias doesn't escalate.
  */
 function escalate(a, aliasName, guildId, userId) {
   if (!a.steps.length && !a.expires) return null;
   const key = `${guildId}:${userId}:${aliasName}`;
   const n = countViolations(key, a.expires) + 1;
   const step = a.steps.filter((s) => s.count <= n).at(-1) ?? a; // highest step reached, else the base action
-  return { action: step.action, dur: step.dur, nick: step.nick, n, violation: { key, at: new Date().toISOString(), expires: a.expires } };
+  return { action: step.action, dur: step.dur, nick: step.nick, n, tag: `(${n}/${a.steps.length + 1})`, violation: { key, at: new Date().toISOString(), expires: a.expires } };
 }
 
 /**
@@ -285,7 +305,7 @@ export function resolveAlias(name, guildId, userId, aliasText) {
   if (!a) return null;
   const esc = escalate(a, name.toLowerCase(), guildId, userId);
   const step = esc ?? a;
-  return { action: step.action, dur: step.dur, nick: step.nick, reason: esc ? `${a.reason} (violation #${esc.n})` : a.reason, violation: esc?.violation };
+  return { action: step.action, dur: step.dur, nick: step.nick, reason: esc ? `${a.reason} ${esc.tag}` : a.reason, violation: esc?.violation };
 }
 
 /**
@@ -300,9 +320,9 @@ export function userCard(guild, userId, member, user = member?.user) {
   const out = member?.communicationDisabledUntil > new Date() ? member.communicationDisabledUntil : null;
   const givers = roleGivers(guild.id, userId); // who gave each role, where known
   const e = new EmbedBuilder()
-    .setAuthor({ name: user?.globalName || user?.username || userId, ...(member?.displayAvatarURL?.() || user?.displayAvatarURL?.() ? { iconURL: member?.displayAvatarURL?.() || user.displayAvatarURL() } : {}) })
+    .setAuthor({ name: user?.globalName || userTag(user) || userId, ...(member?.displayAvatarURL?.() || user?.displayAvatarURL?.() ? { iconURL: member?.displayAvatarURL?.() || user.displayAvatarURL() } : {}) })
     .addFields(
-      { name: 'Username', value: user ? `${user.username}#${user.discriminator ?? '0000'}` : 'Unknown', inline: true },
+      { name: 'Username', value: user ? userTag(user) : 'Unknown', inline: true },
       { name: 'Display name', value: user?.globalName || '—', inline: true },
       { name: 'Nickname', value: member?.nick || '—', inline: true },
       { name: 'User ID', value: `\`${userId}\``, inline: true },
@@ -312,8 +332,48 @@ export function userCard(guild, userId, member, user = member?.user) {
       { name: 'Timed out', value: out ? `Until ${ts(out, 'f')}` : 'No', inline: true },
       { name: 'Record', value: `${count(WARN_FILE)} warning(s), ${count(ACTION_FILE)} action(s), ${count(NOTE_FILE)} note(s)`, inline: true },
     );
+  const ev = !user?.bot && banEvasion(guild.id, userId, member ? namesOf(member) : [...new Set([user?.username, user?.globalName].filter(Boolean))]);
+  if (ev) e.addFields({ name: '🚫 Possible ban evasion', value: `Name "${ev.pair[0]}" looks like "${ev.pair[1]}", a name of banned <@${ev.user}> (\`${ev.user}\`).` });
   if (user?.bot) e.setFooter({ text: 'Bot account' });
   return e.toJSON();
+}
+/** %l on staff: what `userId` has done as a moderator here (all time, and the last 30 days), from the warnings, actions and notes logs. */
+export function modStatsCard(guild, userId) {
+  const since = Date.now() - 30 * 86400e3, mine = [], targets = new Set();
+  for (const [file, kind] of [[WARN_FILE, () => 'w'], [ACTION_FILE, (e) => e.action], [NOTE_FILE, () => 'n']]) {
+    for (const [key, list] of Object.entries(loadJson(file))) {
+      if (!key.startsWith(`${guild.id}:`)) continue;
+      for (const e of list) if (e.by === userId) { mine.push({ kind: kind(e), at: Date.parse(e.at) }); targets.add(key); }
+    }
+  }
+  const n = (k) => { const all = mine.filter((e) => e.kind === k); return `${all.length} (${all.filter((e) => e.at >= since).length} in 30d)`; };
+  const last = Math.max(...mine.map((e) => e.at).filter(Number.isFinite));
+  const hm = (ms) => { const m = Math.round(ms / 60e3); return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${m % 60}m`; }, { active, online, hours } = modTime(guild.id, userId);
+  const times = (s) => `${hm(s.today)} today · ${hm(s.week)} in 7d · ${hm(s.month)} in 30d · ${hm(s.all)} in 90d`;
+  return new EmbedBuilder().setTitle('🛡️ Moderation stats').addFields(
+    ...[['Warnings given', 'w'], ['Timeouts', 't'], ['Kicks', 'k'], ['Bans', 'b'], ['Unbans', 'ub'], ['Roles given', 'ra'], ['Roles taken', 'rr'], ['Notes written', 'n']].map(([name, k]) => ({ name, value: n(k), inline: true })),
+    { name: 'Members moderated', value: String(targets.size), inline: true },
+    { name: 'Total actions', value: `${mine.length} (${mine.filter((e) => e.at >= since).length} in 30d)`, inline: true },
+    { name: 'Last action', value: Number.isFinite(last) ? `<t:${Math.floor(last / 1000)}:R>` : 'Never', inline: true },
+    { name: 'Active in chat', value: times(active), inline: false },
+    { name: 'Online', value: times(online), inline: false },
+    { name: 'Active while online (30d)', value: online.month ? `${Math.min(100, Math.round((100 * active.month) / online.month))}%` : 'Not tracked yet', inline: true },
+    { name: 'Usually online', value: usualHours(hours), inline: true },
+  ).setFooter({ text: 'Commands, aliases and actions in Fluxer itself (while Onyx is online); AutoMod counts as Onyx. Active in chat: messages and moderation actions, each counting as 5 minutes, overlaps merged. Online: checked every 5 minutes; usually online = hours they were online at least half the time in the last 30 days, in your time zone.' }).toJSON();
+}
+/** The hours (UTC, from modTime) someone is online at least half the time, as ranges in the reader's time zone. */
+export function usualHours(hours) {
+  if (hours.every((s) => s == null)) return 'Not tracked yet';
+  const on = hours.map((s) => s >= 0.5), now = new Date();
+  if (on.every(Boolean)) return 'Around the clock';
+  const ts = (h) => `<t:${Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), h) / 1000}:t>`, out = [];
+  for (let h = 0; h < 24; h++) {
+    if (!on[h] || on[(h + 23) % 24]) continue; // not the start of a range
+    let e = h;
+    while (on[(e + 1) % 24]) e = (e + 1) % 24;
+    out.push(`${ts(h)}–${ts((e + 1) % 24)}`);
+  }
+  return out.join(', ') || 'Under half the time at any hour';
 }
 /** userCard for whoever `userId` is: the member, else the user (fetched), else just the ID. */
 async function cardFor(guild, userId) {
@@ -328,12 +388,15 @@ export function historyText(guild, userId) {
   const warns = loadWarns()[key] ?? [], notes = loadJson(NOTE_FILE)[key] ?? [], actions = loadJson(ACTION_FILE)[key] ?? [];
   const head = `📋 **<@${userId}>** in **${guild.name}**: ${warns.length} warning(s), ${actions.length} other action(s), ${notes.length} note(s)`;
   const sec = (title, list, fmt) => (list.length ? [`**${title}**`, ...list.map(fmt)] : []);
-  const did = { t: (a) => `🔇 timed out for ${a.dur}`, k: () => '👢 kicked', b: () => '🔨 banned', ub: () => '✅ unbanned', ut: () => '🔊 timeout removed' };
+  const did = { t: (a) => `🔇 timed out for ${a.dur}`, k: () => '👢 kicked', b: () => '🔨 banned', ub: () => '✅ unbanned', ut: () => '🔊 timeout removed', ra: (a) => `➕ given ${a.roles.map((r) => `<@&${r}>`).join(', ')}`, rr: (a) => `➖ lost ${a.roles.map((r) => `<@&${r}>`).join(', ')}` };
+  const by = (e) => (e.via ? `**${e.via}**` : `<@${e.by}>`); // automatic: what did it, not @Onyx
   let lines = [
-    ...sec('Warnings', warns, (w, i) => `${i + 1}. ${when(w.at)} by <@${w.by}>: ${w.reason}`),
-    ...sec('Timeouts, kicks and bans', actions, (a) => `• ${when(a.at)} ${did[a.action]?.(a) ?? a.action} by <@${a.by}>: ${a.reason}`),
+    ...sec('Warnings', warns, (w, i) => `${i + 1}. ${when(w.at)} by ${by(w)}: ${w.reason}`),
+    ...sec('Timeouts, kicks, bans and roles', actions, (a) => `• ${when(a.at)} ${did[a.action]?.(a) ?? a.action} by ${by(a)}${a.reason ? `: ${a.reason}` : ''}`),
     ...sec('Notes', notes, (n, i) => `${i + 1}. ${when(n.at)} by <@${n.by}>: ${n.text}`), // numbered for %dn
   ];
+  const m = userMessages(guild.id, userId); // last: trimming drops the oldest warnings and actions first
+  if (m.since) lines.push('**Messages sent**', `• ${m.today} today · ${m.week} in the last 7 days · ${m.month} in the last 30 days · ${m.all} in total (counted since ${when(`${m.since}T00:00:00Z`)})`);
   // Over the limit: drop the oldest entries first (keep section headers).
   while (lines.length && [head, ...lines].join('\n').length > 1950) {
     const i = lines.findIndex((l) => !l.startsWith('**') && !l.startsWith('… '));
@@ -350,7 +413,7 @@ const isUser = (x) => Boolean(parseUserMention(x));
 const leadUsers = (args) => { const n = args.findIndex((x) => !isUser(x)); return n < 0 ? args : args.slice(0, n); };
 const isPurgeArg = (x) => isUser(x) || /^<#\d+>$/.test(x) || x === 'all';
 const GLUED = Object.fromEntries([
-  ...['l', 'n', 'w', 't', 'k', 'b', 'ub', 'dw', 'dn', 'u', 'r', 'ra', 'rr', 'rn'].map((c) => [c, isUser]),
+  ...['l', 'n', 'w', 't', 'k', 'b', 'ub', 'dw', 'dn', 'u', 'r', 'ra', 'rr', 'rn', 'rnd', 'to'].map((c) => [c, isUser]),
   ['p', (x) => /^\d{1,4}$/.test(x) || isPurgeArg(x)], ['p!', isPurgeArg],
   ...['s', 's!'].map((c) => [c, (x) => parseSlow(x) !== null || /^<#\d+>$/.test(x)]), // %s10s, %s<#channel>
 ]);
@@ -388,7 +451,7 @@ export const NUMBERS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '
 export const PICK = { ms: 60e3 }; // how long the list waits for a pick (an object so the smoke test can shorten it)
 /** The list's embeds: up to 5 members one embed each (display name and picture as the author, username in the footer), more in one embed of inline fields. */
 async function pickEmbeds(guild, list, nums) {
-  const shown = (h) => h.globalName || h.username, tag = (h) => `${h.username}#${h.discriminator}`;
+  const shown = (h) => h.globalName || h.username, tag = (h) => userTag(h);
   if (list.length > 5) {
     return [new EmbedBuilder().setTitle('Pick a member').addFields(...list.map((h, i) => ({ name: `${nums[i]} ${shown(h)}`, value: `${tag(h)}${h.nickname ? `\nNickname: ${h.nickname}` : ''}`, inline: true }))).toJSON()];
   }
@@ -432,21 +495,45 @@ async function pickMember(message, name, hits) {
     await prompt.delete().catch(() => {});
   }
 }
-// Commands whose first argument is a member, so it may be a name instead (%ub: banned users aren't members; %r: role names).
-const NAMED = new Set(['l', 'n', 'dn', 'w', 't', 'k', 'b', 'dw', 'u', 'ra', 'rr', 'rn', 'a']);
+// Commands whose first argument is a member, so it may be a name instead (%r: role names). Banned users are found too (findBanned).
+const NAMED = new Set(['l', 'n', 'dn', 'w', 't', 'k', 'b', 'ub', 'dw', 'u', 'ra', 'rr', 'rn', 'rnd', 'a']);
+/** Banned users called `name` (username#1234, or any case a username or display name), as findMembers returns them. */
+export async function findBanned(guild, name) {
+  const [, user, disc] = name.match(/^(.+)#(\d{4})$/) ?? [null, name];
+  const q = user.toLowerCase(), lq = looseName(user);
+  const hits = (await guild.fetchBans()).map((b) => ({ userId: b.user.id, username: b.user.username, discriminator: b.user.discriminator, globalName: b.user.globalName }));
+  const exact = hits.filter((h) => (disc ? h.username?.toLowerCase() === q && h.discriminator === disc : [h.username, h.globalName].some((n) => n?.toLowerCase() === q)));
+  return exact.length || disc ? exact : hits.filter((h) => lq && [h.username, h.globalName].some((n) => looseName(n) === lq));
+}
 /** args[i] (or a "quoted name" from it) is a name, not a user: swap in the member's ID. Returns an error text, or null. */
 async function resolveName(message, args, i) {
   let j = i;
   if (args[i].startsWith('"')) while (j < args.length - 1 && !(args[j].endsWith('"') && (j > i || args[i].length > 1))) j++;
   const name = args.slice(i, j + 1).join(' ').replace(/^"|"$/g, '');
   if (!name) return null;
-  const hits = await findMembers(message.guild, name).catch(() => null);
+  let hits = await findMembers(message.guild, name).catch(() => null);
   if (!hits) return `❌ Couldn't search the members for **${name}**. Use an @mention or a user ID.`;
-  if (!hits.length) return `❌ No member is called **${name}**. Use their username (username#1234 if several share it), display name, nickname, an @mention or a user ID.`;
+  if (!hits.length) hits = await findBanned(message.guild, name).catch(() => []); // %u / %ub / %l on someone banned
+  if (!hits.length) return `❌ No member or banned user is called **${name}**. Use their username (username#1234 if several share it), display name, nickname, an @mention or a user ID.`;
   const id = hits.length === 1 ? hits[0].userId : await pickMember(message, name, hits);
   if (!id) return `❌ Nobody picked from the list for **${name}**, so nothing was done.`;
   args.splice(i, j - i + 1, id);
   return null;
+}
+
+/**
+ * With a reply, args[i] that is exactly one member's username (or username#1234) is the target instead of the replied-to
+ * author. Anything else (no such username, or several sharing it) stays part of the reason: "%w links" by reply still warns.
+ */
+async function usernameOverride(message, args, i, needDisc = false) {
+  const w = args[i];
+  if (!w || w.startsWith('"')) return false;
+  const [, user, disc] = w.match(/^(.+)#(\d{4})$/) ?? [null, w];
+  if (needDisc && !disc) return false; // with a reply, a bare word ("%b sure, evader") is the reason, not a member called "sure"
+  const hits = (await findMembers(message.guild, w).catch(() => [])).filter((h) => h.username?.toLowerCase() === user.toLowerCase() && (!disc || h.discriminator === disc));
+  if (hits.length !== 1) return false;
+  args[i] = hits[0].userId;
+  return true;
 }
 
 // Forwards: Fluxer sends a forward's comment as a separate message right after it, so "channel:author" -> the forwarded
@@ -466,6 +553,7 @@ export function canUse(guild, member, { botRoles } = {}) {
 export async function handle(message, PREFIX, opts = {}) {
   if (message.author.bot || !message.guild) return;
   if (await runAutomod(message, opts)) return; // blocked: not run as a command either
+  if (await checkPastes(message, opts).catch((e) => (console.error(e), false))) return; // its linked pastes, the same way
   await noteTicketReply(message).catch((e) => console.error(e)); // before commands: %pin's rename must come after this one
   if (isForward(message)) {
     const now = Date.now();
@@ -559,6 +647,12 @@ async function command(message, PREFIX, opts) {
   let key = cmd?.toLowerCase() ?? '';
   if (key.startsWith(PREFIX.toLowerCase())) key = `a${key.slice(PREFIX.length)}`; // %%x = %ax, %% x = %a x
   if (Object.hasOwn(LONG_NAMES, key)) key = LONG_NAMES[key];
+  // %ticket open = %to; %ticket close [completed|notplanned] = %tc / %tcc / %tcn.
+  if (key === 'ticket' && /^(open|close)$/i.test(args[0] ?? '')) {
+    const as = /^c/i.test(args[0]) && args[1]?.toLowerCase().match(/^(completed|notplanned|not-planned)$/)?.[1];
+    key = /^o/i.test(args[0]) ? 'to' : as ? (as === 'completed' ? 'tcc' : 'tcn') : 'tc';
+    args = args.slice(as ? 2 : 1);
+  }
   // Shorthand: %as / %bx! = %a s / %b x! (short command + alias), unless the name is already a command.
   // The user may be glued on too: %as<id> = %a s <id>.
   if (!Object.hasOwn(COMMANDS, key) && !BUILTIN.includes(key) && !Object.hasOwn(customCommands(message.guild.id), key) && !Object.hasOwn(customScripts(message.guild.id), key)) {
@@ -579,7 +673,7 @@ async function command(message, PREFIX, opts) {
       args = [...lead, alias, ...args.slice(lead.length)]; // alias goes where the reason does
     } else {
       // Argument without a space: %p50, %k<@id>. Only when the rest is a valid argument, so %hello isn't %h + ello.
-      const glued = Object.keys({ ...COMMANDS, ...LONG_NAMES }).sort((x, y) => y.length - x.length)
+      const glued = Object.keys({ ...COMMANDS, ...LONG_NAMES, to: 1 }).sort((x, y) => y.length - x.length)
         .find((n) => key.startsWith(n) && GLUED[LONG_NAMES[n] ?? n]?.(key.slice(n.length)));
       if (glued) {
         args = [key.slice(glued.length), ...args];
@@ -593,11 +687,8 @@ async function command(message, PREFIX, opts) {
     key = sub[1].startsWith('a') ? 'ra' : 'rr';
     args = [...(sub[2] ? [sub[2]] : []), ...args.slice(1)];
   }
-  // %gh check <repo> = %gh <repo>, %gh whitelist [repo] = %ghw.
-  if (key === 'gh' && /^(check|whitelist)$/i.test(args[0] ?? '')) {
-    if (/^w/i.test(args[0])) key = 'ghw';
-    args = args.slice(1);
-  }
+  // %mal whitelist / blacklist [repo or sha256] = %malw / %malb.
+  if (key === 'mal' && /^(white|black)list$/i.test(args[0] ?? '')) [key, args] = [/^w/i.test(args[0]) ? 'malw' : 'malb', args.slice(1)];
   // Several users: %a <user> <user> h, %a h <user> <user>, %k <user> <user> reason: the command runs once for each.
   if (['a', 'l', 'n', 'w', 't', 'k', 'b', 'ub', 'dw', 'dn', 'r', 'ra', 'rr', 'rn'].includes(key)) {
     const at = key === 'a' && !isUser(args[0] ?? '') ? 1 : 0;
@@ -617,18 +708,50 @@ async function command(message, PREFIX, opts) {
   return act(message, key, args, PREFIX, opts);
 }
 
+/** The owner, or a member with Administrator or ModerateMembers: who gets moderation stats and active time. */
+const isStaff = (guild, id, member) => guild.ownerId === id || ['Administrator', 'ModerateMembers'].some((p) => member?.permissions?.has(PermissionFlags[p]));
+
+/** What %l posts about a user (also what a reply to it re-renders). */
+async function logPayload(guild, targetId) {
+  const who = await guild.members.resolve(targetId).catch(() => null);
+  const staff = isStaff(guild, targetId, who);
+  return { content: historyText(guild, targetId), embeds: [await cardFor(guild, targetId), ...(staff ? [modStatsCard(guild, targetId)] : [])], allowedMentions: { parse: [] } };
+}
+
 /** One command, after handle() has worked out which (`key`) and its arguments. */
 async function act(message, key, args, PREFIX, opts) {
   const guild = message.guild;
   const mod = message.member ?? (await guild.members.resolve(message.author.id));
   // Members who can't use the bot (no role, or none of Settings › General's `botRoles`) get nothing, not even help/custom
-  // commands, except %close in their own ticket (opened from a panel). The owner always counts.
-  if (!canUse(guild, mod, opts) && !(key === 'close' && isTicketOwner(message.channelId, mod.id))) return;
+  // commands, except closing their own ticket (opened from a panel). The owner always counts.
+  if (!canUse(guild, mod, opts) && !(['tc', 'tcc', 'tcn'].includes(key) && isTicketOwner(message.channelId, mod.id))) return;
   if (key === 'help') return message.reply(helpText(PREFIX, guild.id));
-  if (key === 'close' || key === 'pin') return ticketCommand(key, message, args, mod, PREFIX, opts);
-  if (key === 'open') { // members use the ticket panel; %open is only for staff
-    if (!mod.permissions.has(PermissionFlags.ManageChannels)) return message.delete().catch(() => {});
-    return ticketCommand('ticket', message, args, mod, PREFIX, opts);
+  if (['tc', 'tcc', 'tcn', 'pin'].includes(key)) return ticketCommand(key, message, args, mod, PREFIX, opts);
+  if (key === 'to' && !opts.silent && !opts.toDm) { // nothing in the channel it's typed in; only errors go to the mod's DMs (closed DMs: dropped)
+    const { reply, send } = message;
+    message.send = message.reply = (t) => (message.chainNote?.(t), /^❌/.test(t) ? message.author.createDM().then((c) => c.send(t)).catch(() => null) : Promise.resolve(null));
+    try { return await act(message, key, args, PREFIX, { ...opts, toDm: true }); } finally { Object.assign(message, { reply, send }); }
+  }
+  if (key === 'to') { // members use the ticket panel; %to is only for staff
+    if (!mod.permissions.has(PermissionFlags.ModerateMembers)) return message.delete().catch(() => {});
+    try { // quiet: the command message goes too, opened or not (errors went to DMs)
+      // %to <user> [subject], or as a reply: a ticket with that member instead of for the mod. A username only if it's
+      // exactly one member's, so "%to help" stays a subject.
+      let id = parseUserMention(args[0] ?? '') || ((await usernameOverride(message, args, 0, !!(message.referencedMessage || message.messageReference))) && args[0]);
+      if (id) args = args.slice(1);
+      else if (message.referencedMessage || message.messageReference) {
+        const r = message.referencedMessage ?? (await message.client.channels.fetchMessage(message.messageReference.channelId, message.messageReference.messageId).catch(() => null));
+        if (r?.author?.bot) return await message.reply("❌ Bots can't have tickets.");
+        id = r?.author?.id;
+      }
+      let user = null;
+      if (id && id !== mod.id) { // yourself: the usual ticket
+        user = (await guild.members.resolve(id).catch(() => null))?.user;
+        if (!user) return await message.reply('❌ That user is not in this server.');
+        if (user.bot) return await message.reply("❌ Bots can't have tickets.");
+      }
+      return await ticketCommand('ticket', message, args, mod, PREFIX, opts, user);
+    } finally { await message.delete().catch(() => {}); }
   }
   let replied = null;
   // A typed user wins: the replied-to (or forwarded) message is ignored, so it's neither the target nor deleted.
@@ -647,17 +770,30 @@ async function act(message, key, args, PREFIX, opts) {
   }
   // A reply to the bot's %l output: about the user it shows, and that log stays (it isn't their message to delete).
   const logged = replied?.author?.id === message.client.user?.id && replied.content?.match(/^📋 \*\*<@(\d+)>\*\* in /);
-  if (logged) replied = { author: { id: logged[1] }, delete: async () => {} };
+  // Then edit that log to show the action applied (re-rendered; a failed command leaves it as it was).
+  if (logged && !opts.fromLog) {
+    const log = replied;
+    try { return await act(message, key, args, PREFIX, { ...opts, fromLog: true }); } finally { if (log.edit) await log.edit(await logPayload(guild, logged[1])).catch(() => {}); }
+  }
+  // A reply to an alert (AutoMod, Malguard, anti-nuke, staff left): about the member it names, and the alert stays. %u keeps its own handling.
+  const alerted = !logged && key !== 'u' && replied?.author?.id === message.client.user?.id
+    && replied.content?.match(/^(?:<@&\d+> )?(?:🛡️ AutoMod |🧪 \*\*Malguard|🚨 \*\*Anti-nuke|🚪 \*\*Staff left)[^\n]*?<@(\d+)>/u);
+  if (logged || alerted) replied = { author: { id: (logged || alerted)[1] }, delete: async () => {} };
+  // In a ticket, no reply and no user typed: the command is about the ticket's opener (%ra verified, %w spam). Nothing to delete.
+  const opener = !replied && !typedUser && !['p', 'p!'].includes(key) && (key === 'a' || Object.hasOwn(COMMANDS, key)) && ticketOwner(message.channelId);
+  if (opener) replied = { author: { id: opener }, delete: async () => {} };
   // Only for those allowed to run it: others get the usual refusal, not a search or a list.
-  if (!replied && NAMED.has(key) && args.length && (mod.permissions.has(PermissionFlags[COMMANDS[key].perm]) || ((key === 'ra' || key === 'rr') && grantable(guild, mod, opts.roleGrants).size))) {
+  if (NAMED.has(key) && args.length && (mod.permissions.has(PermissionFlags[COMMANDS[key].perm]) || ((key === 'ra' || key === 'rr') && grantable(guild, mod, opts.roleGrants).size))) {
     // %a takes the user and alias in either order: the name is whichever isn't an alias. A short form (%wx name) put its alias first.
     const i = (key === 'a' ? !parseUserMention(args[0]) && parseActionAliases(opts.actionAliases).aliases.has(args[0].toLowerCase()) : opts.shortAlias && args[0] === opts.shortAlias) ? 1 : 0;
     if (args[i] && !parseUserMention(args[i])) {
-      const error = await resolveName(message, args, i);
-      if (error) return message.reply(error);
-      if (i && key !== 'a') args.unshift(args.splice(1, 1)[0]); // the member first, then the alias as the reason
+      if (replied) { if (await usernameOverride(message, args, i, true)) replied = null; } // a typed username#1234 wins over the reply
+      else { const error = await resolveName(message, args, i); if (error) return message.reply(error); }
+      if (!replied && i && key !== 'a') args.unshift(args.splice(1, 1)[0]); // the member first, then the alias as the reason
     }
   }
+  // %rnd <user> [reason] = %rn <user> "{rand}" [reason] (after name lookup, so the user is a mention by now).
+  if (key === 'rnd') { args.splice(isUser(args[0] ?? '') ? 1 : 0, 0, '"{rand}"'); key = 'rn'; }
   let esc = null; // escalation of the alias used, if it escalates
   const preset = key === 'a';
   if (preset) {
@@ -674,7 +810,7 @@ async function act(message, key, args, PREFIX, opts) {
     esc = who ? escalate(a, alias.toLowerCase(), guild.id, who) : null;
     const step = esc ?? a;
     key = step.action;
-    const reason = esc ? `${a.reason} (violation #${esc.n})` : a.reason;
+    const reason = esc ? `${a.reason} ${esc.tag}` : a.reason;
     args = [...(target ? [target] : []), ...(step.dur ? [step.dur] : []), ...(key === 'rn' ? `"${step.nick}"`.split(/\s+/) : []), ...reason.split(/\s+/), ...(note.length ? ['—', ...note] : [])];
   }
   if (!Object.hasOwn(COMMANDS, key)) { // hasOwn: not inherited names like %constructor
@@ -709,20 +845,35 @@ async function act(message, key, args, PREFIX, opts) {
     await message.delete().catch(() => {});
     return message.send(r.text);
   }
-  if (name === 'ghw') {
-    const r = ghWhitelistCommand(args, guild.id, PREFIX);
+  if (name === 'malw' || name === 'malb') {
+    const r = malListCommand(name === 'malw' ? 'whitelist' : 'blacklist', args, guild.id, PREFIX);
     return r.error ? message.reply(r.error) : message.send({ content: r.text, allowedMentions: { parse: [] } });
   }
-  if (name === 'gh') {
+  if (name === 'mal') {
     // One message: "Scanning…", edited into the result once the scan is done.
     const status = await message.send('🔎 Scanning, this can take a few minutes…').catch(() => null);
     // No pings: the text has the repo's description, which its (possibly malicious) owner wrote.
-    const r = await ghCheckCommand(args, opts, PREFIX, guild.id), t = r.error ?? r.text, out = { content: t, allowedMentions: { parse: [] } };
+    const files = [message, replied].flatMap((m) => [...(m?.attachments?.values?.() ?? [])]);
+    const r = await malCommand(args, opts, PREFIX, guild.id, files), t = r.error ?? r.text, out = { content: t, allowedMentions: { parse: [] } };
     if (status?.edit && (await status.edit(out).then(() => true, () => false))) return message.chainNote?.(t); // so scripts/chains see the result
     return r.error ? message.reply(t) : message.send(out);
   }
+  // %u replying to an anti-nuke alert: give the roles back, as %ra would (so within the mod's own role height).
+  const alert = name === 'u' && !args.length && replied?.author?.id === message.client.user?.id && parseAlert(replied.content);
+  if (alert) {
+    if (alert.userId === mod.id) return message.reply("❌ You can't give your own roles back: ask another mod.");
+    const r = await roleCommand(message, 'ra', [`<@${alert.userId}>`, alert.roles.join(' ')], null, mod, PREFIX, opts).catch((e) => ({ error: `❌ Failed: ${e.message}` }));
+    if (r.error) return message.reply(r.error);
+    record(guild.id, mod.id, { ...r.rec, msg: message.id });
+    await message.send({ content: r.text, allowedMentions: { parse: [] } });
+    return message.delete().catch(() => {});
+  }
   if (name === 'u') {
-    const r = await undoCommand(message, mod, opts, args[0] && isUser(args[0]) ? parseUserMention(args[0]) : undefined).catch((e) => ({ error: `❌ Undo failed: ${e.message}` }));
+    // A reply to a %l log: about the user it shows.
+    const typed = args[0] && isUser(args[0]) ? parseUserMention(args[0]) : null;
+    const nums = args.slice(typed ? 1 : 0).join(' ').split(/[\s,]+/).filter(Boolean);
+    const who = typed ?? replied?.author?.id; // numbers also work as a reply, or in a ticket (its opener)
+    const r = await (who && /^#?\d/.test(nums[0] ?? '') ? undoWarnings(message, mod, opts, who, nums) : undoCommand(message, mod, opts, typed ?? logged?.[1])).catch((e) => ({ error: `❌ Undo failed: ${e.message}` }));
     if (r.error) return message.reply(r.error);
     record(guild.id, mod.id, { action: name, msg: message.id }); // marker only: an edit mustn't undo something else again
     await message.delete().catch(() => {});
@@ -746,7 +897,6 @@ async function act(message, key, args, PREFIX, opts) {
   }
 
   const parsed = parseArgs(args, replied?.author?.id, name === 't');
-  if (name === 'l' && !parsed.targetId) parsed.targetId = ticketOwner(message.channelId); // %l alone in a ticket: its opener
   const { targetId, duration: given, reason: typed } = parsed;
   // No duration given: the default from Settings (validated on save), else 10m.
   // An alias as the whole reason (%k @user s): its reason, and for %t its duration unless one was typed.
@@ -757,13 +907,13 @@ async function act(message, key, args, PREFIX, opts) {
   const alias = preset || ['n', 'l', 'dw', 'dn', 'rn'].includes(name) ? null : parseActionAliases(opts.actionAliases).aliases.get(aliasName);
   // Used as a reason, an escalating alias still counts as a violation (the command's action still wins).
   if (alias && targetId) esc = escalate(alias, aliasName, guild.id, targetId);
-  const reason = alias ? (esc ? `${alias.reason} (violation #${esc.n})` : alias.reason) + (note ? ` — ${note}` : '') : typed;
+  const reason = alias ? (esc ? `${alias.reason} ${esc.tag}` : alias.reason) + (note ? ` — ${note}` : '') : typed;
   const durText = given ? args.find(parseDuration) : alias?.dur ?? (parseDuration(opts.defaultTimeout) ? opts.defaultTimeout : '10m');
   const duration = given ?? parseDuration(durText);
   const usage = PREFIX + (preset ? COMMANDS.a.usage : command.usage);
   if (!targetId) return message.reply(`Usage: \`${usage}\`, or reply to (or forward) a message with \`${usage.replace(' <user>', '')}\``);
   if (name === 'l') {
-    await message.send({ content: historyText(guild, targetId), embeds: [await cardFor(guild, targetId)], allowedMentions: { parse: [] } });
+    await message.send(await logPayload(guild, targetId));
     return message.delete().catch(() => {});
   }
   if (targetId === message.author.id) return message.reply("❌ You can't moderate yourself.");
@@ -781,9 +931,9 @@ async function act(message, key, args, PREFIX, opts) {
     if (name === 't' && target.permissions?.has(PermissionFlags.Administrator)) return message.reply("❌ Administrators can't be timed out (Fluxer doesn't allow it). Remove their admin role first, or use a kick or ban.");
   }
 
-  const tag = target ? target.user.username : targetId;
+  const tag = target ? userTag(target.user) : targetId;
   const targetNames = namesOf(target); // before acting: the library forgets a kicked/banned user
-  const auditReason = `${message.author.username}: ${reason}`;
+  const auditReason = `${userTag(message.author)}: ${reason}`;
   const dm = opts.silent ? async () => {} : (text) => target?.user.createDM().then((c) => c.send(text)).catch(() => {});
 
   // On success: post the result in the channel (not as a reply, since the command is deleted) and delete the command.
@@ -835,19 +985,19 @@ async function act(message, key, args, PREFIX, opts) {
         await target.kick(auditReason);
         noteAction(guild, message.author.id, 'remove', message.client, opts); // anti-nuke: the audit log shows Onyx, not the mod
         rec({ action: 'k', target: targetId, tag, at: logAction(guild.id, targetId, { action: 'k', reason, by: message.author.id }) });
-        await purge(guild, targetId, PURGE_MS);
-        return done(pickMessage(opts.kickBanMessages, '👢 Kicked **{user}**: {reason}', { user: tag, reason, mod: message.author.username, action: 'kicked' }));
+        await done(pickMessage(opts.kickBanMessages, '👢 Kicked **{user}**: {reason}', { user: tag, reason, mod: userTag(message.author), action: 'kicked' }));
+        return purge(guild, targetId, PURGE_MS); // after the reply: across every channel it can take minutes
       case 'b':
         await dm(`🔨 You were banned from **${guild.name}**: ${reason}`);
         await guild.ban(targetId, { reason: auditReason, deleteMessageSeconds: PURGE_MS / 1000 }); // Fluxer purges server-side
         noteAction(guild, message.author.id, 'remove', message.client, opts);
         rec({ action: 'b', target: targetId, tag, at: logAction(guild.id, targetId, { action: 'b', reason, by: message.author.id, names: targetNames }) });
-        return done(pickMessage(opts.kickBanMessages, '🔨 Banned **{user}**: {reason}', { user: tag, reason, mod: message.author.username, action: 'banned' }));
+        return done(pickMessage(opts.kickBanMessages, '🔨 Banned **{user}**: {reason}', { user: tag, reason, mod: userTag(message.author), action: 'banned' }));
       case 'rn': { // %rn <user> [new name] or %rn <user> "<new name>" <reason>
         const rest = args.slice(args[0] && parseUserMention(args[0]) === targetId ? 1 : 0).join(' ').trim();
         const [template, why] = rest.startsWith('"') ? nickArg(rest) ?? [rest, ''] : [rest, ''];
         const old = target.nick ?? null, nick = nickFrom(template, target) || null;
-        await target.edit({ nick, reason: why ? `${message.author.username}: ${why}` : `${message.author.username}: rename` });
+        await target.edit({ nick, reason: `${userTag(message.author)}: ${why || 'rename'}` });
         rec({ action: 'rn', target: targetId, tag, old });
         if (why) await dm(`✏️ Your nickname in **${guild.name}** was ${nick ? `changed to **${nick}**` : 'removed'}: ${why}`);
         return done(nick ? `✏️ Renamed **${tag}** to **${nick}**.` : `✏️ Removed the nickname of **${tag}**.`);
@@ -915,7 +1065,7 @@ async function scriptCommand(message, name, code, args, PREFIX, opts) {
   try {
     await runLua(code, api, {
       args, text: args.join(' '), prefix: PREFIX, channel: message.channelId, reply_to: message.referencedMessage?.author?.id ?? null,
-      author: { id: author.id, name: author.username }, guild: { id: guild.id, name: guild.name },
+      author: { id: author.id, name: userTag(author) }, guild: { id: guild.id, name: guild.name },
     });
   } catch (e) {
     return api.reply(`❌ \`${PREFIX}${name}\` failed: ${e.message}`);
@@ -924,7 +1074,8 @@ async function scriptCommand(message, name, code, args, PREFIX, opts) {
 
 export const status = { state: 'stopped', user: null, error: null };
 let client = null;
-let ticketTimer = null; // closes silent and idle tickets, every minute
+let presenceTimer = null;
+let ticketTimer = null, threadTimer = null; // close silent and idle tickets / lock quiet comment threads, every minute
 
 /** Channels and roles the bot can see, for the web UI pickers: { channels: [{ id, name, type, guild }], roles: [{ id, name, guild }] }. */
 export function listGuildItems() {
@@ -940,12 +1091,13 @@ export function listGuildItems() {
 // shortcut: lookups are kept in memory until restart; a renamed user shows the old name until then.
 // Kept on disk so a restart doesn't look everyone up again. shortcut: a renamed user keeps the old name here until removed from the file.
 export const NAME_FILE = process.env.ONYX_NAME_FILE ?? new URL('./usernames.json', import.meta.url);
-const looked = new Map(Object.entries(loadJson(NAME_FILE))); // userId -> username, or null if the lookup failed
+// userId -> username#1234, or null if the lookup failed; plain usernames were saved before discriminators: looked up again.
+const looked = new Map(Object.entries(loadJson(NAME_FILE)).filter(([, n]) => n === null || n.includes('#')));
 const missing = new Set();
-/** A user's username if known now, else null (and queued for fetchMissingNames). */
+/** A user's username#1234 if known now, else null (and queued for fetchMissingNames). */
 export function memberName(guildId, userId) {
   if (status.state !== 'online' || !userId) return null;
-  const n = client.guilds.get(guildId)?.members.get(userId)?.user?.username ?? client.users.get(userId)?.username ?? looked.get(userId);
+  const n = userTag(client.guilds.get(guildId)?.members.get(userId)?.user ?? client.users.get(userId)) ?? looked.get(userId);
   if (n === undefined) missing.add(userId);
   return n ?? null;
 }
@@ -962,7 +1114,7 @@ export async function fetchMissingNames() {
       const id = missing.values().next().value;
       missing.delete(id);
       if (!/^\d{15,}$/.test(id) || looked.has(id)) continue;
-      await client.users.fetch(id).then((u) => looked.set(id, u.username ?? null), (e) => { if (e?.statusCode !== 429) looked.set(id, null); });
+      await client.users.fetch(id).then((u) => looked.set(id, userTag(u) ?? null), (e) => { if (e?.statusCode !== 429) looked.set(id, null); });
       if (looked.size % 20 === 0) writeJson(NAME_FILE, Object.fromEntries(looked)); // now and then, not per user
     }
     writeJson(NAME_FILE, Object.fromEntries(looked));
@@ -982,6 +1134,63 @@ export function startNameCheck(guildId, opts) {
 }
 
 /** Servers the bot is in, for the dashboard: [{ id, name, members, online, channels: Map(id -> name) }]. */
+/** A post in one of Settings › General's comment channels that pings a role, @everyone or @here gets a "Comments" thread, with its slowmode (default 10m). */
+export async function commentThread(m, opts) {
+  const chans = String(opts.commentChannels ?? '').match(/\d{15,}/g);
+  if (!chans?.includes(m.channelId) || !(m.mentionEveryone || m.mentionRoles?.length)) return;
+  const thread = await m.startThread({ name: 'Comments', autoArchiveDuration: hideAfter(lockMs(opts)), rateLimitPerUser: parseSlow(opts.commentSlowmode?.trim() || '10m') ?? 600, reason: 'Comments on an announcement' });
+  // Normal members (@everyone + Settings › Moderation's normal member role) who see the post but can't send there can't comment either.
+  // shortcut: Fluxer has no separate thread permission, so this assumes threads follow the channel's Send Messages.
+  const ch = m.guild?.channels?.get(m.channelId), role = opts.purgeRole?.trim();
+  if (opts.commentWarn !== false && ch && visibleTo(m.guild, ch, role) && !visibleTo(m.guild, ch, role, PermissionFlags.ViewChannel | PermissionFlags.SendMessages)) {
+    await thread.send({ content: `⚠️ Members who can see <#${m.channelId}> don't have the Send Messages permission there, so they can't comment in this thread. Give them Send Messages in the channel, or stop comment threads for it (web UI › Settings › General).`, allowedMentions: { parse: [] } });
+  }
+}
+
+/**
+ * Lock (and archive) the bot's "Comments" threads in each community's comment channels once nobody has posted in one for
+ * `commentLock` (Settings › General; default 30m, "off" for never). Run every minute. Nothing is stored: active threads are
+ * listed from Fluxer each time.
+ */
+/** A community's comment thread lock time in ms (Settings › General, default 30m), or 0 for never. */
+const lockMs = (opts) => (/^(off|0)$/i.test(opts.commentLock?.trim() ?? '') ? 0 : parseDuration(opts.commentLock?.trim() || '30m') ?? 0);
+/**
+ * "Hide after inactivity" for a thread locked after `ms`: Fluxer's shortest choice (1h, 1d, 3d, 1w) that isn't shorter, so
+ * the thread is still listed as active when it's due to lock (a hidden one isn't seen, so never locked). Never: 1 week.
+ */
+export const hideAfter = (ms) => [60, 1440, 4320, 10080].find((min) => ms && min * 60e3 >= ms) ?? 10080;
+export async function lockIdleThreads(c, guilds = {}, now = Date.now()) {
+  for (const g of c.guilds.values()) {
+    const opts = guilds[g.id] ?? {}, chans = String(opts.commentChannels ?? '').match(/\d{15,}/g);
+    const lock = lockMs(opts);
+    if (!chans || !lock) continue;
+    const { threads } = await g.fetchActiveThreads();
+    for (const t of threads) {
+      if (t.locked || t.ownerId !== c.user?.id || !chans.includes(t.parentId)) continue;
+      const last = Number((BigInt(t.lastMessageId ?? t.id) >> 22n) + 1420070400000n); // the newest message's time (or the thread's)
+      if (now - last < lock) continue;
+      await t.edit({ locked: true, archived: true, reason: 'Comments: nothing posted for a while' }).catch((e) => console.error(`lock thread ${t.id}: ${e.message}`));
+    }
+  }
+}
+
+const adminCache = new Map(); // userId -> { at, ids }
+/** IDs of the communities where `userId` is the owner or has Administrator (who can edit them in the web UI). Kept a minute. */
+export async function adminGuilds(userId, guilds = status.state === 'online' ? [...client.guilds.values()] : []) {
+  if (!/^\d{15,}$/.test(String(userId))) return [];
+  const hit = adminCache.get(userId);
+  if (hit && Date.now() - hit.at < 60e3) return hit.ids;
+  const ids = [];
+  let failed = false;
+  for (const g of guilds) {
+    if (g.ownerId === userId) { ids.push(g.id); continue; }
+    const m = g.members.get(userId) ?? (await g.members.resolve(userId).catch((e) => { if (e?.statusCode !== 404) failed = true; return null; }));
+    if (m?.permissions?.has(PermissionFlags.Administrator)) ids.push(g.id);
+  }
+  if (!failed) adminCache.set(userId, { at: Date.now(), ids }); // a failed lookup (rate limit): asked again next time
+  return ids;
+}
+
 export function listGuilds() {
   if (status.state !== 'online') return [];
   return client.guilds.map((g) => ({ id: g.id, name: g.name, members: g.memberCount, online: g.onlineCount, channels: new Map(g.channels.map((c) => [c.id, c.name])) }));
@@ -1023,6 +1232,20 @@ export async function sendTicketPanel(channelId, title, description) {
   return m;
 }
 
+/** Posts a reaction role panel ("<emoji> <role>" lines) and reacts with each emoji. Returns { id, roles: { emojiKey: roleId } }. */
+export async function sendReactionRolePanel(channelId, title, description, lines) {
+  const guild = client?.guilds.find((g) => g.channels.has(channelId));
+  if (!guild) throw new Error('the bot is offline or not in that channel\'s community');
+  const { pairs, errors } = parseReactionRoles(guild, lines);
+  const me = await guild.members.fetchMe(), myTop = Math.max(0, ...me.roles.cache.map((r) => r.position));
+  for (const { role } of pairs) if (role.position >= myTop) errors.push(`I can't give **${role.name}**: it's equal to or above my highest role`);
+  if (errors.length) throw new Error(errors.join(' | '));
+  const list = pairs.map((p) => `${p.emoji} <@&${p.role.id}>`).join('\n');
+  const m = await sendMessage(channelId, '', { title: title || '🎭 Pick your roles', description: `${description ? `${description}\n\n` : ''}${list}`, color: '#5865f2' });
+  for (const p of pairs) await m.react(p.emoji);
+  return { id: m.id, roles: Object.fromEntries(pairs.map((p) => [p.key, p.role.id])) };
+}
+
 export async function sendMessage(channelId, content, e = {}) {
   const { embeds } = buildPayload(content, e);
   return client.channels.send(channelId, { content: content || undefined, embeds });
@@ -1062,27 +1285,30 @@ const CATCHUP_PAGES = 10;
 /**
  * Run AutoMod on the messages sent after message `after` in every text channel, oldest first. Returns how many were checked.
  * Commands in them are not run: a late purge, pause or ban would surprise everyone. `skip`: IDs already handled live.
- * shortcut: at most CATCHUP_PAGES x 100 messages per channel, starting from the oldest missed; raise it for busier servers.
+ * `until`: stop before this message ID (a bounded re-check), with no page limit.
+ * shortcut: unbounded, at most CATCHUP_PAGES x 100 messages per channel, starting from the oldest missed; raise it for busier servers.
  */
-export async function catchUp(client, guilds, after, skip = new Set()) {
+export async function catchUp(client, guilds, after, skip = new Set(), until = null) {
   let n = 0;
   for (const g of client.guilds.values()) {
     const { prefix, jtc, ...opts } = guilds[g.id] ?? {};
     for (const ch of g.channels.values()) {
       if (!ch.isTextBased?.() || !ch.messages) continue;
       let from = after;
-      for (let page = 0; page < CATCHUP_PAGES; page++) {
+      for (let page = 0, end = false; !end && (until || page < CATCHUP_PAGES); page++) {
         const batch = await ch.messages.fetch({ limit: 100, after: from }).then((b) => [...b.values()], () => []); // no access: skip
         batch.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
         for (const m of batch) {
+          if (until && BigInt(m.id) >= BigInt(until)) { end = true; break; }
           if (BigInt(m.id) <= BigInt(after) || m.author.bot || skip.has(m.id)) continue;
           skip.add(m.id);
           m.guildId ??= g.id; // messages fetched over REST come without it
           n++;
           // Like a live message: AutoMod, then (if it's still there) the repo scan.
-          if (!(await runAutomod(m, opts).catch((e) => (console.error(e), false)))) await checkRepos(m, opts).catch((e) => console.error(e));
+          const blocked = (m2) => runAutomod(m2, opts).then((b) => b || checkPastes(m2, opts)).catch((e) => (console.error(e), false));
+          if (!(await blocked(m))) await checkRepos(m, opts).catch((e) => console.error(e));
         }
-        if (batch.length < 100) break;
+        if (end || batch.length < 100) break;
         from = batch.at(-1).id;
       }
     }
@@ -1096,13 +1322,36 @@ export async function startBot({ token, guilds = {} }) {
   client = null;
   Object.assign(status, { state: 'stopped', user: null, error: null });
   if (!token) return;
-  const c = (client = new Client({ rest: { retries: 0 } })); // the gate does the retrying, so a 429 pauses everything
+  // rest: the gate does the retrying, so a 429 pauses everything. waitForGuilds: without it Ready fires while guilds are empty
+  // stubs, so the catch-up scan saw no channels and messages sent during a restart were never checked.
+  // shortcut: a guild that never arrives after READY delays Ready (and queued events) forever; add a timeout if that happens.
+  const c = (client = new Client({ rest: { retries: 0 }, waitForGuilds: true }));
   clearInterval(ticketTimer);
   ticketTimer = setInterval(() => { if (client === c && status.state === 'online') closeIdleTickets(c, guilds).catch((e) => console.error(e)); }, 60e3);
+  clearInterval(threadTimer);
+  threadTimer = setInterval(() => { if (client === c && status.state === 'online') lockIdleThreads(c, guilds).catch((e) => console.error(`comment threads: ${e.message}`)); }, 60e3);
   gate(c.rest);
+  // Staff presence: Fluxer doesn't push it to bots, but answers a member request with presences (only online ones listed).
+  // fluxerjs drops those from its chunk event, so they're read from the raw gateway dispatch.
+  // shortcut: polls the first 100 tracked staff (one request's limit); batch the IDs if a community has more.
+  clearInterval(presenceTimer);
+  presenceTimer = setInterval(() => {
+    if (client !== c || status.state !== 'online') return;
+    for (const g of c.guilds.values()) {
+      const ids = trackedStaff(g.id).slice(0, 100);
+      if (ids.length) try { c.requestGuildMembers({ guildId: g.id, userIds: ids, presences: true, nonce: 'onyx-presence' }); } catch (e) { console.error(`presence poll: ${e.message}`); }
+    }
+  }, POLL_MS);
+  const watched = new WeakSet();
   c.on(Events.Ready, () => {
-    Object.assign(status, { state: 'online', user: c.user?.username });
-    console.log(`Logged in as ${c.user?.username}`);
+    if (c._ws && !watched.has(c._ws)) {
+      watched.add(c._ws);
+      c._ws.on('dispatch', ({ payload: p }) => {
+        if (p.t === 'GUILD_MEMBERS_CHUNK' && p.d?.nonce === 'onyx-presence') onPresence(p.d.guild_id, (p.d.presences ?? []).filter((x) => x.status && x.status !== 'offline' && x.status !== 'invisible').map((x) => x.user?.id).filter(Boolean));
+      });
+    }
+    Object.assign(status, { state: 'online', user: userTag(c.user) });
+    console.log(`Logged in as ${userTag(c.user)}`);
     // shortcut: waits 15s for guild voice states before deleting empty temp channels; a slower sync could delete an occupied one.
     setTimeout(() => client === c && cleanup(c), 15e3);
     for (const g of c.guilds.values()) { pruneInvites(g, guilds[g.id]?.inviteKeep); backfillRoles(g, c); }
@@ -1115,42 +1364,54 @@ export async function startBot({ token, guilds = {} }) {
   // AutoMod's member name rules: on joining, and when a name changes (not on every other member update).
   const nameCheck = (m) => checkName(m, c, guilds[m.guild.id] ?? {}).catch((e) => console.error(e));
   // Notifications (ban evasion, impersonation, returning offenders, raids): same moments.
-  const notifyCheck = (m, joined) => { try { checkMember(m, joined); } catch (e) { console.error(e); } };
+  const notifyCheck = (m, joined) => { try { checkMember(m, joined, guilds[m.guild.id] ?? {}); } catch (e) { console.error(e); } };
   const namesChanged = nameTracker();
   c.on(Events.GuildMemberAdd, (m) => { namesChanged(null, m); nameCheck(m); notifyCheck(m, true); });
   c.on(Events.GuildMemberUpdate, (old, m) => { if (namesChanged(old, m)) { nameCheck(m); notifyCheck(m, false); } });
   c.on(Events.MessageReactionAdd, (p) => onTicketReaction(c, p, guilds).catch((e) => console.error(e))); // reads guilds live: new panels work without a restart
+  c.on(Events.MessageReactionAdd, (p) => onReactionRole(c, p, guilds, true).catch((e) => console.error(`reaction role: ${e.message}`)));
+  c.on(Events.MessageReactionRemove, (p) => onReactionRole(c, p, guilds, false).catch((e) => console.error(`reaction role: ${e.message}`)));
   c.on(Events.MessageReactionAdd, (p) => { // reaction spam (Notifications)
     const g = p.reaction?.guild;
     if (!g || p.user?.bot || p.userId === c.user?.id) return;
     try { checkReaction(g, p.member ?? g.members.get?.(p.userId), p.userId, p.channelId, p.messageId, guilds[g.id]?.purgeRole); } catch (e) { console.error(e); }
   });
-  c.on(Events.GuildMemberRemove, (m) => onLeave(m.guild.id));
+  c.on(Events.GuildMemberRemove, (m) => { onLeave(m.guild.id); staffLeft(m, c, guilds[m.guild.id] ?? {}).catch((e) => console.error(e)); });
   c.on(Events.GuildAuditLogEntryCreate, (e) => { // anti-nuke: bans, kicks, prunes, channel and role deletions by people
     const g = e.guildId && c.guilds.get(e.guildId);
     if (g && AUDIT_KINDS[e.actionType]) noteAction(g, e.userId, AUDIT_KINDS[e.actionType], c, guilds[g.id] ?? {});
+    if (g && e.userId && e.userId !== c.user?.id && isStaff(g, e.userId, g.members.get?.(e.userId))) onModActivity(g.id, e.userId); // actions in Fluxer itself
     if (g) try { logAudit(e, g, c); onAuditRoles(e, g, c); } catch (err) { console.error(err); } // moderation history, who gave roles
   });
-  c.on(Events.MessageCreate, (m) => { if (m.guild && !m.author.bot) { onMessage(m.guild.id, m.channelId, m.author.id); notePost(m.guild.id, m.author.id, m.channelId); } });
+  c.on(Events.MessageCreate, (m) => { if (m.guild && !m.author.bot) { onMessage(m.guild.id, m.channelId, m.author.id); if (isStaff(m.guild, m.author.id, m.member)) onModActivity(m.guild.id, m.author.id); notePost(m.guild.id, m.author.id, m.channelId); } });
   // Messages missed while offline (restart, lost connection): AutoMod checks them once we're back.
   const busy = new Set(); // IDs handled while a catch-up runs, so a message is never handled both live and by the scan
   let scanning = false;
+  // Until a catch-up finishes, live messages don't move the saved position: a restart mid-scan redoes the gap instead of losing it.
+  let hold = true, newest = null;
   const scan = async () => {
-    const after = loadJson(SEEN_FILE).id;
-    if (scanning || !after) return; // no ID yet: first run, nothing was missed
+    if (scanning) return;
+    const seen = loadJson(SEEN_FILE);
+    if (!seen.id) { hold = false; return; } // no ID yet: first run, nothing was missed
     scanning = true;
     try {
-      const n = await catchUp(c, guilds, after, busy);
+      let n = await catchUp(c, guilds, seen.id, busy);
+      // recheck { from, to }: a one-off range set by hand in lastseen.json, dropped once done.
+      if (seen.recheck) n += await catchUp(c, guilds, seen.recheck.from, busy, seen.recheck.to);
       if (n) console.log(`Caught up: AutoMod checked ${n} missed message(s)`);
-    } catch (e) { console.error(e); } finally { scanning = false; busy.clear(); }
+      writeJson(SEEN_FILE, { id: newest && BigInt(newest) > BigInt(seen.id) ? newest : seen.id });
+      hold = false;
+    } catch (e) { console.error(e); } finally { scanning = false; busy.clear(); newest = null; }
   };
   c.on(Events.Ready, scan); // not on Resumed: a resume replays the missed events itself
   c.on(Events.MessageCreate, (m) => {
     if (!m.guild) return;
     if (scanning) { if (busy.has(m.id)) return; busy.add(m.id); }
-    // Written per message, so a restart resumes exactly here. shortcut: a crash mid catch-up skips the rest of that gap.
-    if (BigInt(m.id) > BigInt(loadJson(SEEN_FILE).id ?? 0)) writeJson(SEEN_FILE, { id: m.id });
+    // Written per message, so a restart resumes exactly here; while held, kept for when the catch-up finishes.
+    if (hold) { if (!newest || BigInt(m.id) > BigInt(newest)) newest = m.id; }
+    else if (BigInt(m.id) > BigInt(loadJson(SEEN_FILE).id ?? 0)) writeJson(SEEN_FILE, { id: m.id });
     const { prefix, jtc, ...opts } = guilds[m.guild.id] ?? {}; // opts: the community's other settings
+    commentThread(m, opts).catch((e) => console.error(`comments thread in ${m.channelId}: ${e.message}`)); // any author: Onyx's own posts too
     handleNew(m, prefix || '%', opts).catch((e) => console.error(e));
   });
   c.on(Events.MessageUpdate, (old, m) => onEdit(c, old, m, guilds).catch((e) => console.error(e)));
@@ -1160,5 +1421,7 @@ export async function startBot({ token, guilds = {} }) {
   } catch (err) {
     console.error(err);
     if (client === c) Object.assign(status, { state: 'error', error: err.message });
+    // Network errors (DNS not up yet at boot) retry; a bad token doesn't, so it can't loop.
+    if ((err.cause ?? err).syscall) setTimeout(() => { if (client === c) startBot({ token, guilds }).catch((e) => console.error(e)); }, 15e3);
   }
 }

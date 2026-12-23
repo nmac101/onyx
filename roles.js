@@ -1,6 +1,8 @@
 // %r: role info, a member's roles, or every role. %ra / %rr: give or take one or more roles.
 import { PermissionFlags, parseUserMention } from '@fluxerjs/core';
 import { noteRoles } from './roleadds.js';
+import { logAction } from './bot.js';
+import { userTag } from './notify.js';
 
 const topPos = (m) => (m.guild.ownerId === m.id ? Infinity : Math.max(0, ...m.roles.cache.map((r) => r.position)));
 const byPos = (a, b) => b.position - a.position;
@@ -72,7 +74,7 @@ export async function roleCommand(message, name, args, replied, mod, PREFIX, opt
   if (!targetId) return { error: usage };
   const target = await guild.members.resolve(targetId).catch(() => null);
   if (!target) return { error: '❌ That user is not in this server.' };
-  const tag = target.user.username;
+  const tag = userTag(target.user);
   if (name === 'r') {
     const names = [...target.roles.cache.values()].sort(byPos).map((r) => r.name);
     return { text: `🎭 **${tag}** has ${names.length} role(s): ${names.join(', ') || 'none'}`.slice(0, 2000), member: target };
@@ -99,9 +101,10 @@ export async function roleCommand(message, name, args, replied, mod, PREFIX, opt
   if (!roles.length) return { error: failed };
   for (const role of roles) await (name === 'ra' ? target.roles.add(role.id) : target.roles.remove(role.id));
   if (name === 'ra') noteRoles(guild.id, targetId, roles.map((r) => r.id), mod.id); // for %l: who gave it
-  const list = roles.map((r) => `**${r.name}**`).join(', ');
+  const list = roles.map((r) => `**${r.name}**`).join(', '), roleName = roles.map((r) => r.name).join(', ');
+  const at = logAction(guild.id, targetId, { action: name, roles: roles.map((r) => r.id), roleName, by: mod.id }); // for %l
   return {
     text: `${name === 'ra' ? `✅ Gave ${list} to **${tag}**.` : `➖ Took ${list} from **${tag}**.`}${failed ? `\n${failed}` : ''}`.slice(0, 2000),
-    rec: { action: name, target: targetId, tag, roles: roles.map((r) => r.id), roleName: roles.map((r) => r.name).join(', ') },
+    rec: { action: name, target: targetId, tag, roles: roles.map((r) => r.id), roleName, at },
   };
 }

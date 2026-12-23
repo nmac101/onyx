@@ -4,10 +4,11 @@ import { PermissionFlags } from '@fluxerjs/core';
 import { readJson as loadJson, writeJson } from './store.js';
 import { ACTION_FILE, WARN_FILE } from './bot.js';
 import { visibleTo } from './purge.js';
+import { summary } from './insights.js';
 
 export const NOTIFY_FILE = process.env.ONYX_NOTIFY_FILE ?? new URL('./notifications.json', import.meta.url);
 const KEEP = 500;
-const RAID_JOINS = 10, RAID_MS = 60e3, RAID_QUIET = 10 * 60e3; // 10 joins in a minute; then quiet for 10 minutes
+const RAID_JOINS = 10, RAID_X = 5, RAID_MS = 60e3, RAID_QUIET = 10 * 60e3; // 10 joins in a minute, or 5x the usual rate if higher; then quiet for 10 minutes
 const REACT_MSGS = 10, REACT_MS = 60e3; // reactions on 10 different messages in a minute; then quiet for RAID_QUIET
 
 export const loadNotifications = (guildId) => loadJson(NOTIFY_FILE)[guildId] ?? [];
@@ -16,6 +17,8 @@ export function notify(guildId, n) {
   saveNotifications(guildId, [...loadNotifications(guildId), { ...n, at: new Date().toISOString(), read: false }]);
 }
 
+/** How a user is shown: username#1234 (just the username if Fluxer gives no discriminator). */
+export const userTag = (u) => (u?.discriminator && u.discriminator !== '0' ? `${u.username}#${u.discriminator}` : u?.username);
 /** A member's names: username, display name, nickname. */
 export const namesOf = (m) => [...new Set([m?.user?.username, m?.user?.globalName, m?.nick].filter(Boolean))];
 
@@ -34,6 +37,9 @@ export function similar(x, y) {
   return a.slice(i + 1) === b.slice(i + 1) || a.slice(i) === b.slice(i + 1) || a.slice(i + 1) === b.slice(i);
 }
 const match = (mine, theirs) => { for (const a of mine) for (const b of theirs) if (similar(a, b)) return [a, b]; return null; };
+// shortcut: "common" = only letters and spaces, under 8 letters (John, henry, lol); swap for a names list if real ones slip by.
+/** A name too common to say who someone is: plain letters, short. Ban evasion skips these; impersonation of staff still checks them. */
+export const commonName = (s) => /^[\p{L} ]+$/u.test(String(s ?? '').trim()) && fold(s).length < 8;
 
 const joins = new Map(); // guildId -> [join times], for raid detection
 const lastRaid = new Map();
@@ -61,27 +67,35 @@ export function checkReaction(guild, member, userId, channelId, messageId, roleI
 }
 setInterval(() => { for (const [k, l] of reacts) if (Date.now() - l.at(-1).t > REACT_MS) reacts.delete(k); }, 10 * 60e3).unref();
 
-/** Check a member who joined (`joined`) or changed a name. */
-export function checkMember(member, joined) {
+/** Names impersonation looks for: the owner's, bots', and staff's, or (if `roles`, Settings › Moderation) members' with one of those roles. */
+const isProtected = (guild, m, roles) => (roles ? guild.ownerId === m.id || m.user?.bot || m.roles?.roleIds?.some((id) => roles.includes(id)) : isStaff(guild, m));
+/** Ban evasion: `names` look like those of someone still banned in `gid` (bans logged with names, see logAction). { user, pair } or null. */
+export function banEvasion(gid, userId, names) {
+  for (const [key, list] of Object.entries(loadJson(ACTION_FILE))) {
+    const [g, user] = key.split(':');
+    if (g !== gid || user === userId) continue;
+    const last = list.filter((a) => a.action === 'b' || a.action === 'ub').at(-1);
+    const pair = last?.action === 'b' && match(names.filter((n) => !commonName(n)), (last.names ?? []).filter((n) => !commonName(n)));
+    if (pair) return { user, pair };
+  }
+  return null;
+}
+/** Check a member who joined (`joined`) or changed a name (opts: the community's settings). */
+export function checkMember(member, joined, opts = {}) {
   const guild = member.guild, gid = guild.id, mine = namesOf(member);
   if (member.user?.bot) return;
   // shortcut: only staff in the bot's member cache are compared; fetch all members if staff get missed.
-  if (!isStaff(guild, member)) {
+  const roles = String(opts.impersonationRoles ?? '').match(/\d{15,}/g);
+  if (!isStaff(guild, member) && !isProtected(guild, member, roles)) {
     for (const s of guild.members.values?.() ?? []) {
-      const pair = s.id !== member.id && isStaff(guild, s) && match(mine, namesOf(s));
+      const pair = s.id !== member.id && isProtected(guild, s, roles) && match(mine, namesOf(s));
       if (pair) { notify(gid, { type: 'impersonation', user: member.id, other: s.id, text: `Name "${pair[0]}" looks like "${pair[1]}", a name of a staff member or bot.` }); break; }
     }
   }
-  // Ban evasion: looks like someone still banned here (bans logged with names, see logAction).
-  const actions = loadJson(ACTION_FILE);
-  for (const [key, list] of Object.entries(actions)) {
-    const [g, user] = key.split(':');
-    if (g !== gid || user === member.id) continue;
-    const last = list.filter((a) => a.action === 'b' || a.action === 'ub').at(-1);
-    const pair = last?.action === 'b' && match(mine, last.names ?? []);
-    if (pair) { notify(gid, { type: 'ban_evasion', user: member.id, other: user, text: `Name "${pair[0]}" looks like "${pair[1]}", the name of a banned user.` }); break; }
-  }
+  const ev = banEvasion(gid, member.id, mine);
+  if (ev) notify(gid, { type: 'ban_evasion', user: member.id, other: ev.user, text: `Name "${ev.pair[0]}" looks like "${ev.pair[1]}", the name of a banned user.` });
   if (!joined) return;
+  const actions = loadJson(ACTION_FILE);
   // Timeouts and kicks Onyx gave by itself don't count: AutoMod's short timeouts, and name-rule kicks that ask them to
   // come back with a better name. Bans and warnings always do, and so does anything a moderator did.
   const bot = member.client?.user?.id ?? guild.members?.me?.id;
@@ -92,7 +106,8 @@ export function checkMember(member, joined) {
   }
   const now = Date.now(), recent = [...(joins.get(gid) ?? []).filter((t) => now - t < RAID_MS), now];
   joins.set(gid, recent);
-  if (recent.length >= RAID_JOINS && now - (lastRaid.get(gid) ?? 0) > RAID_QUIET) {
+  const usual = summary(gid, 7).joins / (7 * 1440); // joins per minute over the last week (insights)
+  if (recent.length >= Math.max(RAID_JOINS, RAID_X * usual) && now - (lastRaid.get(gid) ?? 0) > RAID_QUIET) {
     lastRaid.set(gid, now);
     notify(gid, { type: 'raid', user: member.id, text: `${recent.length} members joined in the last minute.` });
   }

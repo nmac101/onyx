@@ -114,6 +114,11 @@ import { extOf, isImageBytes, matchFiles, parseRule } from './automod.js';
   assert.match(await m('cat.png', 'fake'), /not really an image/);
   assert.equal(await m('cat.png', 'unreadable'), null); // can't read it: let through
   assert.equal(await m('notes.txt', 'fake'), null); // not an image type: bytes not checked
+  const named = parseRule({ type: 'attachment', name: 'n', enabled: 'on', block: 'on', blockTypes: 'message.txt' }, 'z').rule;
+  assert.deepEqual(named.blockTypes, ['message.txt']);
+  assert.match(await matchFiles(named, [{ filename: 'Message.TXT' }]), /blocked file name/);
+  assert.equal(await matchFiles(named, [{ filename: 'notes.txt' }]), null);
+  assert(parseRule({ type: 'attachment', block: 'on', blockTypes: '../x' }, 'w').error);
 }
 console.log('ok attachments');
 import { transcriptText } from './tickets.js';
@@ -135,9 +140,10 @@ import { toTop } from './tickets.js';
 console.log('ok ticket position');
 import { postName } from './tickets.js';
 { // transcript post titles: the name without any status prefix (the outcome is a tag)
-  const t = { newPrefix: '🔴・', answeredPrefix: '⚫・' };
+  const t = { newPrefix: '🟢・', answeredPrefix: '⚫・' };
   assert.deepEqual(postName(t, '⚫・bob#1'), { name: 'bob#1', title: 'bob#1' });
-  assert.equal(postName(t, '🟡・bob#1').title, 'bob#1');
+  assert.equal(postName(t, '‼️・bob#1').title, 'bob#1');
+  assert.equal(postName(t, '\u203C・bob#1').title, 'bob#1'); // variation selector dropped by the server
   assert.equal(postName({ newPrefix: '🆕・' }, '🆕・ticket-old').title, 'ticket-old'); // an older ticket
 }
 console.log('ok post names');
@@ -162,6 +168,18 @@ import { outcomeTag } from './tickets.js';
   assert.equal(await outcomeTag({ availableTags: [], createTag: async () => { throw new Error('no perms'); } }, 'completed'), null);
 }
 console.log('ok tags');
+import { makeRoom } from './tickets.js';
+{ // at the active thread limit: delete the forum's oldest open post (not other channels' threads) and retry
+  const deleted = [], full = Object.assign(new Error('limit'), { code: 'MAX_ACTIVE_THREADS' });
+  const threads = [{ id: '30', parent_id: 'f' }, { id: '5', parent_id: 'other' }, { id: '200', parent_id: 'f' }];
+  const forum = { id: 'f', guildId: 'g', client: { rest: { get: async (r) => (assert.equal(r, '/guilds/g/threads/active'), { threads }), delete: async (r) => deleted.push(r) } } };
+  let n = 0;
+  assert.equal(await makeRoom(forum, async () => { if (n++ < 1) throw full; return 'post'; }), 'post');
+  assert.deepEqual(deleted, ['/channels/30']);
+  await assert.rejects(makeRoom({ ...forum, id: 'none' }, async () => { throw full; }), /limit/); // no posts of its own to delete
+  await assert.rejects(makeRoom(forum, async () => { throw new Error('other'); }), /other/);
+}
+console.log('ok transcript room');
 import { readJson, writeJson } from './store.js';
 { // atomic save; a corrupt file is moved aside instead of being read as {} and overwritten
   const { mkdtempSync, readdirSync, writeFileSync, rmSync } = await import('node:fs');
@@ -178,3 +196,9 @@ import { readJson, writeJson } from './store.js';
   rmSync(dir, { recursive: true });
 }
 console.log('ok store');
+import { userTag } from './notify.js';
+assert.equal(userTag({ username: 'onyx', discriminator: '4917' }), 'onyx#4917');
+assert.equal(userTag({ username: 'onyx', discriminator: '0' }), 'onyx');
+assert.equal(userTag({ username: 'onyx' }), 'onyx');
+assert.equal(userTag(undefined), undefined);
+console.log('ok tags');

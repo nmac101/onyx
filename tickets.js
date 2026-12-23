@@ -1,15 +1,17 @@
-// Tickets: 🎫 on a ticket panel (anyone, even with no role) or `%open [subject]` (Manage Channels) opens a private text channel for the opener and staff; `%close [reason]` (or `%c`) in it deletes it, DMing the reason to the opener.
+// Tickets: 🎫 on a ticket panel (anyone, even with no role) or `%to [subject]` / `%ticket open` (Moderate Members) opens a private text channel for the opener and staff;
+// `%tcc [reason]` / `%tcn [reason]` in it close it as completed / not planned, DMing the opener (with the reason, if given). Plain `%tc` (`%ticket close`) is for the opener: staff must say which.
 // Staff = roles with Moderate Members (Administrators see every channel anyway).
 import { PermissionFlags } from '@fluxerjs/core';
 import { readJson, writeJson } from './store.js';
 import { parseDuration } from './bot.js';
+import { userTag } from './notify.js';
 
 // `%pin [new name]` in it (staff) moves it to the pinned tickets category and renames it.
 // Settings › Tickets (defaults in TICKET_DEFAULTS; empty turns each off):
 // - a new ticket's name starts with `ticketNewPrefix` (🆕・) until someone other than its opener writes in it;
 // - `ticketCloseEmoji` (✅) / `ticketNotPlannedEmoji` (❌) on its first message (the bot's welcome, `closeMsg`) closes it as
 //   completed / not planned, for the opener or staff;
-// - it closes itself if nobody writes in it in its first `ticketSilentClose` (10m), or nobody has for `ticketIdleClose` (3d);
+// - it closes itself if nobody writes in it in its first `ticketSilentClose` (10m), or nobody has for `ticketIdleClose` (1d);
 //   pinned ones stay unless `ticketPinnedClose`;
 // - `ticketTranscriptForum` (a forum channel ID): closing first saves its messages there as a post with a transcript file,
 //   then replays each message in that post through a webhook, under its author's name and avatar.
@@ -20,6 +22,8 @@ import { parseDuration } from './bot.js';
 export const TICKET_FILE = process.env.ONYX_TICKET_FILE ?? new URL('./tickets.json', import.meta.url);
 const load = () => readJson(TICKET_FILE);
 const save = (t) => writeJson(TICKET_FILE, t, 2);
+// Change the file as it is now: a copy loaded before an await may be stale (another ticket opened or closed meanwhile).
+const update = (fn) => { const all = load(); fn(all); save(all); };
 
 const { ViewChannel: VIEW, SendMessages: SEND, ReadMessageHistory: HISTORY, AttachFiles: FILES } = PermissionFlags;
 const ACCESS = String(VIEW | SEND | HISTORY | FILES);
@@ -37,10 +41,10 @@ export function ticketOverwrites(guild, ownerId) {
 export const TICKET_EMOJI = '🎫';
 export const NEW_EMOJI = '🆕'; // older tickets' prefix
 export const CLOSE_EMOJI = '✅', NOT_PLANNED_EMOJI = '❌';
-// Names: 🔴・ until staff answer, then ⚫・; 🟡・ while it needs another staff member (URGENT_EMOJI by staff on its first message).
+// Names: 🟢・ (GitHub open) whether or not staff have answered (the answered prefix is a separate setting); ‼️・ while it needs another staff member (URGENT_EMOJI by staff on its first message).
 // The transcript post is named without it, and tagged with the outcome instead (OUTCOME_TAGS).
-export const URGENT_EMOJI = '🚨', URGENT_PREFIX = '🟡・';
-export const TICKET_DEFAULTS = { ticketNewPrefix: '🔴・', ticketAnsweredPrefix: '⚫・', ticketCloseEmoji: CLOSE_EMOJI, ticketNotPlannedEmoji: NOT_PLANNED_EMOJI, ticketSilentClose: '10m', ticketIdleClose: '3d' };
+export const URGENT_EMOJI = '🚨', URGENT_PREFIX = '‼️・';
+export const TICKET_DEFAULTS = { ticketNewPrefix: '🟢・', ticketAnsweredPrefix: '🟢・', ticketCloseEmoji: CLOSE_EMOJI, ticketNotPlannedEmoji: NOT_PLANNED_EMOJI, ticketSilentClose: '10m', ticketIdleClose: '1d' };
 /** A community's ticket setting: the default while never saved; saved empty means off. */
 export const ticketSetting = (opts, k) => opts?.[k] ?? TICKET_DEFAULTS[k];
 /** A ticket duration setting in ms; 0 = off (empty, off or 0). */
@@ -50,9 +54,9 @@ const TRANSCRIPT_MAX = 10000; // shortcut: messages per transcript (100 per API 
 const stamp = (d) => d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 /** The transcript file's text: a header, then each message oldest first with its attachments' and embeds' gist. */
 export function transcriptText(name, t, msgs, by, closedAt) {
-  const who = (id) => { const u = msgs.find((m) => m.author?.id === id)?.author; return u ? `${u.username} (${id})` : id; };
+  const who = (id) => { const u = msgs.find((m) => m.author?.id === id)?.author; return u ? `${userTag(u)} (${id})` : id; };
   const lines = msgs.map((m) => [
-    `[${stamp(m.createdAt)}] ${m.author?.username ?? 'unknown'}${m.author?.bot ? ' [bot]' : ''}: ${m.content ?? ''}`,
+    `[${stamp(m.createdAt)}] ${userTag(m.author) ?? 'unknown'}${m.author?.bot ? ' [bot]' : ''}: ${m.content ?? ''}`,
     ...[...(m.attachments?.values?.() ?? [])].map((a) => `    attachment: ${a.filename ?? a.name ?? 'file'} ${a.url ?? ''}`),
     ...(m.embeds ?? []).map((e) => `    embed: ${[e.title, e.description].filter(Boolean).join(' - ')}`),
   ].join('\n'));
@@ -60,7 +64,8 @@ export function transcriptText(name, t, msgs, by, closedAt) {
     `Closed by: ${by ? `${by.name} (${by.id})` : 'Onyx, automatically (idle)'} at ${stamp(closedAt)}`, ...(by?.as ? [`Closed as: ${by.as}`] : []), `Messages: ${msgs.length}`, '', ...lines, ''].join('\n');
 }
 /** A ticket channel's name without its state prefix (new, answered or needs another staff member). */
-const baseName = (t, chName) => [URGENT_PREFIX, t?.newPrefix, t?.answeredPrefix].reduce((n, p) => (p && n.startsWith(p) ? n.slice(p.length) : n), chName ?? '') || 'ticket';
+// ‼・ too: in case the server drops the emoji variation selector from the channel name.
+const baseName = (t, chName) => [URGENT_PREFIX.replace('\uFE0F', ''), URGENT_PREFIX, t?.newPrefix, t?.answeredPrefix].reduce((n, p) => (p && n.startsWith(p) ? n.slice(p.length) : n), chName ?? '') || 'ticket';
 /** The ticket's name without its prefix, which is also its transcript post's title: the outcome is in the post's tag. */
 export function postName(t, chName) {
   const name = baseName(t, chName);
@@ -83,16 +88,33 @@ async function saveTranscript(channels, ch, t, forumId, by) {
   const ts = (d) => `<t:${Math.floor(d.getTime() / 1000)}:f>`;
   const content = `🎫 **${name}**${t?.owner ? ` by <@${t.owner}>` : ''}: ${t?.subject ?? ''}\nOpened ${t?.at ? ts(new Date(t.at)) : 'at an unknown time'}, closed ${ts(now)} ${by ? `by <@${by.id}>${by.as ? ` as ${by.as}` : ''}` : 'automatically (idle)'}. ${msgs.length} message(s)${msgs.length >= TRANSCRIPT_MAX ? ` (only the newest ${TRANSCRIPT_MAX})` : ''}.`;
   const tag = await outcomeTag(forum, by?.as);
-  const post = await forum.threads.createPost({
+  const post = await makeRoom(forum, () => forum.threads.createPost({
     name: title.slice(0, 100), reason: 'Ticket closed', ...(tag && { appliedTags: [tag] }),
     message: { content: content.slice(0, 2000), files: [{ name: `${name.slice(0, 80)}.txt`, data: Buffer.from(transcriptText(name, t, msgs, by, now)) }], allowedMentions: { parse: [] } },
-  });
+  }));
   // In the background: at the webhook limit (60 a minute) a long ticket takes minutes, and the ticket can go meanwhile.
   if (post?.id) replay(forum, post.id, msgs).catch((e) => console.error(`ticket replay ${name}: ${e.message}`));
 }
 
-// The forum tag for how a ticket was closed (Closed: %close or idle, no outcome), made in the transcript forum the first time it's needed.
-export const OUTCOME_TAGS = { completed: { name: 'Solved', emojiName: '🟢' }, 'not planned': { name: 'Not planned', emojiName: '⭕' }, '': { name: 'Closed', emojiName: '⚫' } };
+/**
+ * Run `create` (making a post in `forum`); while the server is at Fluxer's limit of 1000 active threads,
+ * delete the forum's oldest open (not archived) post and try again. Archived posts don't count, so they're kept.
+ */
+export async function makeRoom(forum, create) {
+  for (let tries = 0; ; tries++) {
+    try { return await create(); } catch (e) {
+      if (e.code !== 'MAX_ACTIVE_THREADS' || tries >= 5) throw e;
+      const { threads = [] } = await forum.client.rest.get(`/guilds/${forum.guildId}/threads/active`);
+      const oldest = threads.filter((x) => x.parent_id === forum.id).sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))[0];
+      if (!oldest) throw e; // the active threads are all elsewhere
+      await forum.client.rest.delete(`/channels/${oldest.id}`);
+      console.log(`transcripts: at the active thread limit, deleted the oldest post ${oldest.name} (${oldest.id})`);
+    }
+  }
+}
+
+// The forum tag for how a ticket was closed (Closed: the opener's %tc or idle, no outcome), made in the transcript forum the first time it's needed.
+export const OUTCOME_TAGS = { completed: { name: 'Solved', emojiName: '🟣' }, 'not planned': { name: 'Not planned', emojiName: '⚪' }, '': { name: 'Closed', emojiName: '🔴' } };
 /** The ID of `forum`'s tag for outcome `as` (creating it if missing), or null if there's no tag (no Manage Channels, 20 tags already). */
 export async function outcomeTag(forum, as) {
   const want = OUTCOME_TAGS[as] ?? OUTCOME_TAGS[''];
@@ -136,14 +158,18 @@ export async function replay(forum, threadId, msgs) {
 /**
  * Save the transcript (if the community has a transcript forum), then delete ticket `channelId` and forget it.
  * `by`: { id, name } of who closed it, or none (idle). Throws without closing it if the transcript can't be saved.
+ * DMs the opener (in `guild`) that it was closed, with `reason` if given, unless they closed it themselves or `opts.silent`.
  */
-async function closeTicket(channels, channelId, tickets = load(), { opts, by } = {}) {
+async function closeTicket(channels, channelId, tickets = load(), { opts, by, guild, reason } = {}) {
   const ch = await channels.fetch(channelId).catch(() => null);
-  const forum = opts?.ticketTranscriptForum?.trim();
-  if (ch && forum) await saveTranscript(channels, ch, tickets[channelId], forum, by);
-  delete tickets[channelId];
-  save(tickets);
+  const forum = opts?.ticketTranscriptForum?.trim(), t = tickets[channelId];
+  if (ch && forum) await saveTranscript(channels, ch, t, forum, by);
+  update((all) => { delete all[channelId]; });
   await ch?.delete(); // already gone: forgotten anyway
+  if (!guild || !t?.owner || t.owner === by?.id || opts?.silent) return;
+  const m = await guild.members.resolve(t.owner).catch(() => null);
+  const how = by ? (by.as ? ` as ${by.as}` : '') : ' automatically, as nobody wrote in it for a while';
+  await m?.user.createDM().then((c) => c.send(`🎫 Your ticket in **${guild.name}** was closed${how}${reason ? `: ${reason}` : '.'}`)).catch(() => {});
 }
 const transcriptError = (e) => `❌ Couldn't save the transcript (${e.message}), so the ticket stays open. Check that I can see the transcript forum and create posts in it, or pick none under Settings › Tickets.`;
 const canClose = (t, member) => t.owner === member.id || member.permissions.has(PermissionFlags.ModerateMembers);
@@ -164,7 +190,7 @@ export async function closeIdleTickets(client, guilds = {}, now = Date.now()) {
     }
     const silent = silentMs && t.spoken === false && now - Date.parse(t.at) >= silentMs;
     if (!silent && !(idleMs && now - last >= idleMs)) continue;
-    await closeTicket(client.channels, id, load(), { opts }).catch(async (e) => {
+    await closeTicket(client.channels, id, load(), { opts, guild: client.guilds?.get(t.guild) }).catch(async (e) => {
       console.error(`ticket ${id}: ${e.message}`);
       const cur = load();
       if (!cur[id] || cur[id].transcriptError) return; // say so once, not every minute
@@ -183,7 +209,7 @@ export async function noteTicketReply(message) {
   if (t.spoken === false) t.spoken = true;
   const answered = t.replied === false && message.author.id !== t.owner;
   if (answered) t.replied = true;
-  // Needs another staff member: 🟡 until someone writes who hadn't written in it before it was marked (nor marked it), nor the opener; then ⚫.
+  // Needs another staff member: ‼️ until someone writes who hadn't written in it before it was marked (nor marked it), nor the opener; then the answered prefix.
   const higher = t.urgent && message.author.id !== t.owner && !t.urgent.seen?.includes(message.author.id);
   if (higher) delete t.urgent;
   save(tickets);
@@ -214,19 +240,18 @@ export function ticketName(guild, user) {
 
 // guild:user -> the open in progress, so a double-click on 🎫 doesn't make two tickets.
 const opening = new Map();
-/** Open a ticket for `user`, or find their open one. Returns { id, existing }. */
+/** Open a ticket for `user` (by staff member `by`, if they opened it for them), or find their open one. Returns { id, existing }. */
 function openTicket(guild, channels, user, ...rest) {
   const k = `${guild.id}:${user.id}`;
   if (!opening.has(k)) opening.set(k, createTicket(guild, channels, user, ...rest).finally(() => opening.delete(k)));
   return opening.get(k);
 }
-async function createTicket(guild, channels, user, subject, PREFIX, opts = {}) {
+async function createTicket(guild, channels, user, subject, PREFIX, opts = {}, by = null) {
   const newPrefix = ticketSetting(opts, 'ticketNewPrefix'), answeredPrefix = ticketSetting(opts, 'ticketAnsweredPrefix'), closeEmoji = ticketSetting(opts, 'ticketCloseEmoji'), notPlannedEmoji = ticketSetting(opts, 'ticketNotPlannedEmoji');
   const tickets = load();
   const open = Object.entries(tickets).find(([, t]) => t.guild === guild.id && t.owner === user.id);
   // Still there? (a ticket channel deleted by hand shouldn't block a new one)
   if (open && (await channels.fetch(open[0]).catch(() => null))) return { id: open[0], existing: true };
-  if (open) delete tickets[open[0]];
   const ch = await guild.createChannel({
     name: newPrefix + ticketName(guild, user).slice(0, 100 - newPrefix.length),
     type: 0, parentId: opts.ticketCategory?.trim() || null, topic: subject,
@@ -234,15 +259,16 @@ async function createTicket(guild, channels, user, subject, PREFIX, opts = {}) {
   });
   await toTop(guild, ch.id, opts.ticketCategory?.trim(), opts.ticketTranscriptForum?.trim());
   const at = new Date().toISOString();
-  const t = (tickets[ch.id] = { owner: user.id, guild: guild.id, subject, at, lastAt: at, spoken: false, replied: false, newPrefix, answeredPrefix });
-  save(tickets);
+  const t = { owner: user.id, guild: guild.id, subject, at, lastAt: at, spoken: false, replied: false, newPrefix, answeredPrefix };
+  update((all) => { if (open) delete all[open[0]]; all[ch.id] = t; });
   const react = [closeEmoji && `${closeEmoji} to close it as completed`, notPlannedEmoji && `${notPlannedEmoji} to close it as not planned`].filter(Boolean);
-  const how = (react.length ? `Use \`${PREFIX}close\` here, or react below with ${react.join(', or ')}.` : `Use \`${PREFIX}close\` here to close it.`)
+  const cmds = `\`${PREFIX}tcc\` here if it's solved or \`${PREFIX}tcn\` if not`;
+  const how = (react.length ? `Use ${cmds}, or react below with ${react.join(', or ')}.` : `Use ${cmds} to close it.`)
     + (react.length ? ` Staff can react with ${URGENT_EMOJI} to ask another staff member to take a look.` : ''); // 🚨 is only added with the close reactions
-  const welcome = await channels.send(ch.id, `🎫 <@${user.id}> opened a ticket: ${subject}\nStaff will be with you soon. ${how}`).catch(() => null);
+  const welcome = await channels.send(ch.id, by ? `🎫 <@${by.id}> opened a ticket with <@${user.id}>: ${subject}\n${how}` : `🎫 <@${user.id}> opened a ticket: ${subject}\nStaff will be with you soon. ${how}`).catch(() => null);
   if (welcome?.id && react.length) {
     Object.assign(t, { closeMsg: welcome.id, closeEmoji: closeEmoji || null, notPlannedEmoji: notPlannedEmoji || null });
-    save(tickets);
+    update((all) => { if (all[ch.id]) all[ch.id] = t; });
     for (const e of [closeEmoji, notPlannedEmoji, URGENT_EMOJI]) if (e) await welcome.react(e).catch(() => {});
   }
   return { id: ch.id, existing: false };
@@ -271,9 +297,10 @@ export async function onTicketReaction(client, p, guilds) {
     const msgs = await ch?.messages?.fetch?.({ limit: 100 }).catch(() => null);
     const seen = [...new Set([member.id, ...[...(msgs?.values?.() ?? [])].filter((m) => !m.author?.bot).map((m) => m.author.id)])];
     t.urgent = { by: member.id, seen };
-    save(tickets);
-    if (ch?.name) await ch.edit({ name: URGENT_PREFIX + baseName(t, ch.name), reason: `Ticket needs another staff member (${member.user?.username ?? member.id})` }).catch((e) => console.error(e));
-    return client.channels.send(p.channelId, { content: `🚨 <@${member.id}> asked another staff member to take a look at this ticket.`, allowedMentions: { parse: [] } }).catch(() => {});
+    update((all) => { if (all[p.channelId]) all[p.channelId].urgent = t.urgent; });
+    if (ch?.name) await ch.edit({ name: URGENT_PREFIX + baseName(t, ch.name), reason: `Ticket needs another staff member (${userTag(member.user) ?? member.id})` }).catch((e) => console.error(e));
+    const admin = [...(guild.roles?.values?.() ?? [])].find((r) => r.name?.toLowerCase() === 'admin'); // pinged, and only it
+    return client.channels.send(p.channelId, { content: `🚨 <@${member.id}> asked another staff member to take a look at this ticket.${admin ? ` <@&${admin.id}>` : ''}`, allowedMentions: admin ? { roles: [admin.id] } : { parse: [] } }).catch(() => {});
   }
   if (guild && t?.closeMsg && t.closeMsg === p.messageId) {
     // Tickets opened before there were two have one close emoji (❌ if none was stored), and no outcome.
@@ -282,8 +309,8 @@ export async function onTicketReaction(client, p, guilds) {
     if (as === null) return;
     const member = p.member ?? (await guild.members.resolve(p.userId).catch(() => null));
     if (member && canClose(t, member)) {
-      const opts = guilds[guild.id] ?? {}, by = { id: member.id, name: member.user?.username ?? member.id, as };
-      return closeTicket(client.channels, p.channelId, tickets, { opts, by }).catch((e) => client.channels.send(p.channelId, transcriptError(e)).catch(() => {}));
+      const opts = guilds[guild.id] ?? {}, by = { id: member.id, name: userTag(member.user) ?? member.id, as };
+      return closeTicket(client.channels, p.channelId, tickets, { opts, by, guild }).catch((e) => client.channels.send(p.channelId, transcriptError(e)).catch(() => {}));
     }
     // Anyone else: take it back off (needs Manage Messages; harmless without).
     return client.channels.fetchMessage(p.channelId, p.messageId).then((m) => m.removeReaction(p.emoji.name, p.userId)).catch(() => {});
@@ -299,18 +326,19 @@ export async function onTicketReaction(client, p, guilds) {
   if (opened.existing) await client.channels.send(opened.id, `<@${p.userId}> you already have this ticket open.`).catch(() => {});
 }
 
-/** Is `channelId` a ticket opened by `userId`? (A member with no role may still %close their own ticket.) */
+/** Is `channelId` a ticket opened by `userId`? (A member with no role may still close their own ticket.) */
 export const isTicketOwner = (channelId, userId) => load()[channelId]?.owner === userId;
 /** Who opened ticket `channelId`, or null if it isn't one. */
 export const ticketOwner = (channelId) => load()[channelId]?.owner ?? null;
 
-export async function ticketCommand(key, message, args, mod, PREFIX, opts = {}) {
+export async function ticketCommand(key, message, args, mod, PREFIX, opts = {}, user = null) {
   const { ticketPinCategory } = opts;
   const channels = message.client.channels;
   if (key === 'ticket') {
     const subject = args.join(' ').trim().slice(0, 200) || 'No subject';
-    const t = await openTicket(message.guild, channels, message.author, subject, PREFIX, opts);
-    return message.reply(t.existing ? `❌ You already have an open ticket: <#${t.id}>` : `🎫 Ticket opened: <#${t.id}>`);
+    const t = await openTicket(message.guild, channels, user ?? message.author, subject, PREFIX, opts, user && message.author);
+    if (t.existing) return message.reply(user ? `❌ **${userTag(user)}** already has an open ticket: <#${t.id}>` : `❌ You already have an open ticket: <#${t.id}>`);
+    return message.reply(user ? `🎫 Ticket opened with **${userTag(user)}**: <#${t.id}>` : `🎫 Ticket opened: <#${t.id}>`);
   }
   const tickets = load();
   const t = tickets[message.channelId];
@@ -321,26 +349,23 @@ export async function ticketCommand(key, message, args, mod, PREFIX, opts = {}) 
     if (!name && !cat) return message.reply(`❌ Give the ticket a new name (\`${PREFIX}pin <name>\`), or pick a category for pinned tickets in Settings › Tickets.`);
     try {
       const ch = await channels.fetch(message.channelId);
-      // The new name keeps the status emoji (🔴・ / ⚫・ / 🟡・) the ticket has now.
+      // The new name keeps the status emoji (🟢・ / ‼️・) the ticket has now.
       const keep = ch.name && baseName(t, ch.name) !== ch.name ? ch.name.slice(0, ch.name.length - baseName(t, ch.name).length) : '';
       const full = name && (keep + baseName(t, name)).slice(0, 100);
       // Only the parent changes, so the ticket's private permissions stay.
-      const edited = await ch.edit({ ...(full && { name: full }), ...(cat && { parentId: cat }), reason: `Ticket pinned by ${message.author.username}` });
+      const edited = await ch.edit({ ...(full && { name: full }), ...(cat && { parentId: cat }), reason: `Ticket pinned by ${userTag(message.author)}` });
       t.pinned = true;
-      save(tickets);
+      update((all) => { if (all[message.channelId]) all[message.channelId].pinned = true; });
       return message.reply(`📌 Ticket pinned${name ? `, renamed to **${edited?.name ?? full}**` : ''}.`);
     } catch (e) {
       return message.reply(`❌ Couldn't pin the ticket (${e.message}). I need the Manage Channels permission${cat ? ', and the pinned category must still exist' : ''}.`);
     }
   }
-  // close
+  // close: %tcc / %tcn as completed / not planned; plain %tc only for the opener, staff must say which.
   if (!canClose(t, mod)) return message.reply('❌ Only the opener or staff can close this ticket.');
-  const reason = args.join(' ').trim().slice(0, 1500), owner = t.owner;
-  const closed = await closeTicket(channels, message.channelId, tickets, { opts, by: { id: message.author.id, name: message.author.username } })
-    .then(() => true, (e) => message.reply(transcriptError(e)).then(() => false));
-  // %close <reason>: tell the opener why by DM (not when they closed it themselves).
-  if (closed && reason && owner && owner !== mod.id && !opts.silent) {
-    const m = await message.guild.members.resolve(owner).catch(() => null);
-    await m?.user.createDM().then((c) => c.send(`🎫 Your ticket in **${message.guild.name}** was closed: ${reason}`)).catch(() => {});
-  }
+  if (key === 'tc' && t.owner !== mod.id) return message.reply(`❓ Was it solved? Close it with \`${PREFIX}tcc [reason]\` (or \`${PREFIX}ticket close completed\`) if it was, or \`${PREFIX}tcn [reason]\` (or \`${PREFIX}ticket close notplanned\`) if not.`);
+  const as = { tcc: 'completed', tcn: 'not planned' }[key] ?? '';
+  const reason = args.join(' ').trim().slice(0, 1500);
+  await closeTicket(channels, message.channelId, tickets, { opts, by: { id: message.author.id, name: userTag(message.author), as }, guild: message.guild, reason })
+    .catch((e) => message.reply(transcriptError(e)));
 }

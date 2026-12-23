@@ -20,6 +20,7 @@ process.env.ONYX_SEEN_FILE = join(dir, 'lastseen.json');
 process.env.ONYX_NOTIFY_FILE = join(dir, 'notifications.json');
 process.env.ONYX_REST_GAP_MS = '20';
 process.env.ONYX_REPOSCAN_FILE = join(dir, 'reposcan.json');
+writeFileSync(process.env.ONYX_REPOSCAN_FILE, JSON.stringify({ 'old/flag': { at: Date.now(), files: [{ path: 'a.exe', malicious: 1, suspicious: 0 }] }, 'old/clean': { at: Date.now(), files: [{ path: 'b.exe', malicious: 0, suspicious: 0 }] }, _files: { aa: { at: Date.now(), stats: { malicious: 2 } }, bb: { at: Date.now(), stats: { malicious: 0 } } } })); // flags without engine names: dropped on load
 (await import('./watchdog.js')).LIMITS.remove = Infinity; // anti-nuke: only its own test bans enough to matter
 process.env.ONYX_NAME_FILE = join(dir, 'usernames.json');
 process.env.ONYX_INSIGHT_FILE = join(dir, 'insights.json');
@@ -36,7 +37,7 @@ writeFileSync(process.env.ONYX_SCRIPT_FILE, JSON.stringify({ '200000000000000001
   sandbox: 'print(io, os.execute, debug, require)\nsend("x", "999999999999999999")',
 } }));
 writeFileSync(process.env.ONYX_CUSTOM_FILE, JSON.stringify({ '200000000000000001': { rules: 'Be nice.', w: 'shadowed by built-in' }, '200000000000000002': { other: 'Another community only.' } }));
-const { handle, pickMessage, parseActionAliases, parseAutoActions, logAudit } = await import('./bot.js');
+const { handle, pickMessage, parseActionAliases, parseAutoActions, logAudit, staffLeft } = await import('./bot.js');
 const voice = await import('./voice.js');
 const automod = await import('./automod.js');
 const { PermissionFlags: P } = await import('@fluxerjs/core');
@@ -70,7 +71,7 @@ const guild = {
   createChannel: async (o) => (log.push(`create ${o.name} type${o.type} in ${o.parentId} topic=${o.topic} ${JSON.stringify(o.permissionOverwrites)}`), { id: 'tick1' }),
   ban: async (id, o) => log.push(`ban ${id} (${o.reason}) purge ${o.deleteMessageSeconds}s`),
   unban: async (id, r) => log.push(`unban ${id} (${r})`),
-  bans: [], fetchBans: async () => guild.bans.map((id) => ({ user: { id } })),
+  bans: [], banUsers: {}, fetchBans: async () => guild.bans.map((id) => ({ user: { id, ...guild.banUsers[id] } })),
 };
 // #general (everyone sees it): newest first, someone else's, the user's recent one, their 3h-old one.
 // #secret: hidden from everyone and no access; #members: only seen via the r-member role.
@@ -134,7 +135,7 @@ async function run(content, from = ID.mod, replyTo, channelId = 'c-general', opt
     delete: async () => log.push('deleted'),
     send: async (t) => { if (t?.embeds) lastEmbeds = t.embeds; log.push(`send: ${typeof t === 'object' && t ? t.content : t}`); },
     id: `m${++msgN}`, ...extra,
-  }, '%', opts);
+  }, extra.prefix ?? '%', opts);
   return log;
 }
 const replied = (l, re) => assert.match(l.at(-1) ?? '', re, JSON.stringify(l, null, 1));
@@ -174,12 +175,24 @@ const cases = [
       replied(await run('%u'), /Gave \*\*Trusted\*\* back to/); // %u deletes, then posts
       assert.deepEqual(ids, [trusted.id]);
       done(await run(`%rr${ID.user} Trusted`), /Took/);
+      const RA = JSON.parse(readFileSync(process.env.ONYX_ACTION_FILE))[`${guild.id}:${ID.user}`].filter((x) => x.roles).at(-1);
+      assert.deepEqual([RA.action, RA.roles, RA.by], ['rr', [trusted.id], ID.mod]); // logged for %l
+      assert.match((await run(`%l ${ID.user}`, ID.mod, null, 'c1'))[0], new RegExp(`➖ lost <@&${trusted.id}> by <@${ID.mod}>$`));
       // Several at once: commas, or mentions/IDs with spaces; the ones that can't be done are listed, the rest still happen.
       const helper = { id: '300000000000000079', name: 'Helper Team', position: 1, permissions: 0n };
       guild.roles.set(helper.id, helper);
       done(await run(`%ra ${ID.user} trusted, helper team`), /Gave \*\*Trusted\*\*, \*\*Helper Team\*\* to \*\*user/);
       assert.deepEqual(ids, [trusted.id, helper.id]);
       replied(await run('%u'), /Took \*\*Trusted, Helper Team\*\* from/); // one %u undoes them all
+      assert.deepEqual(ids, []);
+      // %u replying to an anti-nuke alert gives the removed roles back, within the mod's own role height
+      const alert = { referencedMessage: { author: { id: ID.bot }, content: `<@&5> 🚨 **Anti-nuke:** <@${ID.user}> banned or kicked 6 members in 10 minutes. I removed their roles: <@&${trusted.id}>, <@&${boss.id}>, <@&${helper.id}>. If this was legitimate, reply %u to this message to give them back. Check the audit log.` } };
+      done(await run('%u', ID.mod, null, 'c1', {}, alert), /Gave \*\*Trusted\*\*, \*\*Helper Team\*\* to \*\*user\*\*\.\n❌ \*\*Boss\*\* is equal to or above your highest role/);
+      assert.deepEqual(ids, [trusted.id, helper.id]);
+      assert.deepEqual(await run('%u', ID.user, null, 'c1', {}, alert), ['deleted']); // not a mod: silently deleted
+      const self = { referencedMessage: { ...alert.referencedMessage, content: alert.referencedMessage.content.replace(`<@${ID.user}>`, `<@${ID.mod}>`) } };
+      replied(await run('%u', ID.mod, null, 'c1', {}, self), /can't give your own roles back/);
+      replied(await run('%u'), /Took \*\*Trusted, Helper Team\*\* from/); // and %u again takes them back
       assert.deepEqual(ids, []);
       done(await run(`%ra ${ID.user} <@&${trusted.id}> ${helper.id}`), /Gave \*\*Trusted\*\*, \*\*Helper Team\*\*/);
       const l = await run(`%rr ${ID.user} trusted, boss, nope`);
@@ -282,18 +295,54 @@ const cases = [
       assert(l.some((x) => /timeout user/.test(x)), `${c} ${l}`);
     }
   }],
+  ['a typed username#1234 wins over the reply too; any other word (even a bare username) stays the reason', async () => {
+    const search0 = guild.members.search;
+    const all = [{ userId: ID.user, username: 'user', discriminator: '0001' }, { userId: ID.admin, username: 'twin', discriminator: '0002' }, { userId: ID.inv, username: 'twin', discriminator: '0003' }];
+    guild.members.search = async ({ query }) => ({ members: all.filter((h) => h.username.includes(query.toLowerCase())), hasMore: false });
+    try {
+      let l = await run('%w user links', ID.mod, ID.admin); // reply to admin: a bare "user" is the reason, not the member
+      assert(!l.some((x) => x.startsWith('dm user: ')), l);
+      replied(l, /equal to or above you/); // it went for the admin who wrote the message
+      l = await run('%w User#0001 links', ID.mod, ID.admin); // username#1234, any case
+      assert(!l.includes('deleted replied') && l.some((x) => x.startsWith('dm user: ')), l);
+      done(l, /Warned \*\*user\*\* \(warning #\d+\): links/);
+      l = await run('%w links', ID.mod, ID.user); // not a username: the reply's author, as before
+      assert(l.includes('deleted replied') && l.some((x) => x.startsWith('dm user: ')), l);
+      l = await run('%w twin links', ID.mod, ID.user); // several called that: ambiguous, so the reply wins
+      done(l, /Warned \*\*user\*\* \(warning #\d+\): twin links/);
+    } finally { guild.members.search = search0; }
+  }],
   ['a reply to the bot\'s %l log acts on the user it shows, and keeps the log', async () => {
-    const log0 = { author: { id: ID.bot }, content: `📋 **<@${ID.user}>** in **Test Server**: 0 warning(s), 0 other action(s), 0 note(s)`, delete: async () => log.push('deleted log') };
+    const log0 = { author: { id: ID.bot }, content: `📋 **<@${ID.user}>** in **Test Server**: 0 warning(s), 0 other action(s), 0 note(s)`, delete: async () => log.push('deleted log'), edit: async (o) => log.push(`edited log: ${o.content}`) };
     const l = await run('%t 1h spam', ID.mod, null, 'c1', undefined, { referencedMessage: log0 });
     assert(l.includes('timeout user 3600000ms (mod: spam)'), l);
     assert(!l.includes('deleted log'), l);
+    assert.match(l.at(-1), /^edited log: 📋 [^]*spam/, l); // the log now shows the timeout
     replied(await run('%t 1h spam', ID.mod, null, 'c1', undefined, { referencedMessage: { ...log0, content: 'hello' } }), /Nice try/); // any other bot message: still the bot
   }],
-  ['%l alone in a ticket shows its opener; elsewhere it needs a user', async () => {
+  ['a reply to the bot\'s alerts acts on the member they name, and keeps the alert', async () => {
+    for (const content of [`🛡️ AutoMod **Spam** flagged <@${ID.user}> in <#c1>.\nMatched: x`, `<@&123> 🧪 **Malguard (repo):** <@${ID.user}> posted <https://x> in <#c1>`, `🚪 **Staff left:** <@${ID.user}> (user) left`]) {
+      const l = await run('%t 1h spam', ID.mod, null, 'c1', undefined, { referencedMessage: { author: { id: ID.bot }, content, delete: async () => log.push('deleted alert') } });
+      assert(l.includes('timeout user 3600000ms (mod: spam)') && !l.includes('deleted alert'), l);
+    }
+  }],
+  ['in a ticket, commands without a user or reply are about its opener; a typed user wins; purge is unchanged', async () => {
     writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ tickL: { owner: ID.user, guild: guild.id } }));
     try {
       done(await run('%l', ID.mod, null, 'tickL'), new RegExp(`📋 \\*\\*<@${ID.user}>\\*\\*`));
       replied(await run('%l', ID.mod, null, 'c1'), /Usage/);
+      let l = await run('%w being rude', ID.mod, null, 'tickL');
+      assert(l.includes('dm user: ⚠️ You were warned in **Test Server**: being rude'), JSON.stringify(l));
+      l = await run(`%w ${ID.repeat} spam`, ID.mod, null, 'tickL');
+      assert(l.some((x) => x.startsWith('dm repeat: ⚠️')) && !l.some((x) => x.startsWith('dm user:')), JSON.stringify(l));
+      l = await run('%t 5m loud', ID.mod, null, 'tickL');
+      assert(l.some((x) => x.startsWith('timeout user 300000ms')), JSON.stringify(l));
+      replied(await run('%w', ID.mod, null, 'c1'), /Usage/); // not a ticket: still needs a user or a reply
+      for (const f of [process.env.ONYX_WARN_FILE, process.env.ONYX_ACTION_FILE]) { // leave other tests' counts as they were
+        const all = JSON.parse(readFileSync(f, 'utf8'));
+        for (const k of Object.keys(all)) all[k] = all[k].filter((e) => !['being rude', 'spam', 'loud'].includes(e.reason));
+        writeFileSync(f, JSON.stringify(all));
+      }
     } finally { writeFileSync(process.env.ONYX_TICKET_FILE, '{}'); }
   }],
   ['-dm: the result goes to the DMs of whoever typed it; closed DMs are reported in the channel', async () => {
@@ -340,8 +389,9 @@ const cases = [
   }],
   ['kicks: DM first, then kick', async () => {
     const l = await run(`%k <@${ID.user}> bye`);
-    assert.deepEqual(l.slice(0, 3), ['dm user: 👢 You were kicked from **Test Server**: bye', 'kick user (mod: bye)', 'purge m1']);
-    done(l, /^send: 👢 Kicked \*\*user\*\*: bye$/);
+    assert.deepEqual(l.slice(0, 2), ['dm user: 👢 You were kicked from **Test Server**: bye', 'kick user (mod: bye)']);
+    assert.deepEqual(l.slice(4), ['purge m1', 'purge c5 m1']); // after the reply, so a slow purge doesn't hold it up
+    done(l.slice(0, 4), /^send: 👢 Kicked \*\*user\*\*: bye$/);
   }],
   ['bans a user not in the server', async () => {
     const l = await run(`%b ${ID.gone} raid`);
@@ -352,6 +402,18 @@ const cases = [
     const l = await run(`%ub ${ID.gone} appeal`);
     assert(l.includes(`unban ${ID.gone} (mod: appeal)`), l);
     done(l, /Unbanned/);
+  }],
+  ['a banned user can be named: %ub / %u / %l find them in the ban list (username#1234, username or display name)', async () => {
+    const GONE2 = '100000000000000777'; // nobody else's: no undo log entries
+    guild.bans.push(GONE2); guild.banUsers[GONE2] = { username: 'dumbshit', discriminator: '1558', globalName: 'Dumb Shit' };
+    try {
+      let l = await run('%u dumbshit#1558'); // banned in Fluxer itself: no Onyx action to undo, so the ban itself is lifted
+      assert(l.some((x) => x.startsWith(`unban ${GONE2} (`)), JSON.stringify(l));
+      l = await run('%ub dumbshit#1558 appeal');
+      assert(l.includes(`unban ${GONE2} (mod: appeal)`), l);
+      done(await run('%l "Dumb Shit"'), new RegExp(`📋 \\*\\*<@${GONE2}>\\*\\*`));
+      replied(await run('%ub dumbshit#9999'), /No member or banned user is called \*\*dumbshit#9999\*\*/);
+    } finally { guild.bans.splice(guild.bans.indexOf(GONE2), 1); delete guild.banUsers[GONE2]; }
   }],
   ['unban refuses a member', async () => replied(await run(`%ub ${ID.user}`), /not banned/)],
   ['unban needs Ban Members', async () => assert.deepEqual(await run(`%ub ${ID.gone}`, ID.user), ['deleted'])],
@@ -364,29 +426,27 @@ const cases = [
     members[ID.user].kickable = false;
     try { replied(await run(`%k ${ID.user}`), /I can't do that/); } finally { members[ID.user].kickable = true; }
   }],
-  ['ticket: %open needs Manage Channels; opens a private channel for the opener and staff, one at a time', async () => {
-    assert.deepEqual(await run('%open help', ID.user), ['deleted']); // members use the panel
-    assert.deepEqual(await run('%open help', ID.norole), []);
-    members[ID.user].permissions.add(P.ManageChannels);
+  ['ticket: %to needs Moderate Members; opens a private channel for the opener and staff, one at a time', async () => {
+    assert.deepEqual(await run('%to help', ID.user), ['deleted']); // members use the panel
+    assert.deepEqual(await run('%to help', ID.norole), []);
+    members[ID.user].permissions.add(P.ModerateMembers);
     try {
-    const l = await run('%open my account is broken', ID.user, null, 'c-general', { ticketCategory: 'cat-t' });
+    const l = await run('%ticket open my account is broken', ID.user, null, 'c-general', { ticketCategory: 'cat-t' });
     const ACCESS = String(P.ViewChannel | P.SendMessages | P.ReadMessageHistory | P.AttachFiles);
     const ow = [{ id: guild.id, type: 0, allow: '0', deny: String(P.ViewChannel) }, { id: 'r-staff', type: 0, allow: ACCESS, deny: '0' }, { id: ID.user, type: 1, allow: ACCESS, deny: '0' }];
-    assert.deepEqual(l.slice(0, 2), [`create 🔴・user type0 in cat-t topic=my account is broken ${JSON.stringify(ow)}`, `send to tick1: 🎫 <@${ID.user}> opened a ticket: my account is broken\nStaff will be with you soon. Use \`%close\` here, or react below with ✅ to close it as completed, or ❌ to close it as not planned. Staff can react with 🚨 to ask another staff member to take a look.`]);
-    replied(l, /Ticket opened: <#tick1>/);
+    assert.deepEqual(l.slice(0, 2), [`create 🟢・user type0 in cat-t topic=my account is broken ${JSON.stringify(ow)}`, `send to tick1: 🎫 <@${ID.user}> opened a ticket: my account is broken\nStaff will be with you soon. Use \`%tcc\` here if it's solved or \`%tcn\` if not, or react below with ✅ to close it as completed, or ❌ to close it as not planned. Staff can react with 🚨 to ask another staff member to take a look.`]);
+    assert(!l.some((x) => /^(reply|send):|^dm user: 🎫 Ticket opened/.test(x)), l); // nothing in the channel, and no DM for it
     assert.deepEqual(moves.at(-1), [`/guilds/${guild.id}/channels`, [{ id: 'tick1', preceding_sibling_id: null }]]); // top of the category
     openChannels.add('tick1');
-    replied(await run('%open again', ID.user), /already have an open ticket/);
-    } finally { members[ID.user].permissions.delete(P.ManageChannels); }
+    done(await run('%to again', ID.user), /^dm user: ❌ You already have an open ticket/);
+    } finally { members[ID.user].permissions.delete(P.ModerateMembers); }
   }],
-  ['ticket: 🔴・ until someone other than the opener writes in it, then ⚫・', async () => {
-    channelNames.tick1 = '🔴・ticket-user';
+  ['ticket: answered once someone other than the opener writes in it; stays 🟢・ by default (same prefix: no rename)', async () => {
+    channelNames.tick1 = '🟢・ticket-user';
     assert.equal(JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)).tick1.replied, false);
     assert.deepEqual(await run('still broken', ID.user, null, 'tick1'), []); // the opener: still new
-    let l = await run('hi, looking now', ID.mod, null, 'tick1');
-    assert.deepEqual(l, ['edit channel tick1 {"name":"⚫・ticket-user","reason":"Ticket answered"}']);
+    assert.deepEqual(await run('hi, looking now', ID.mod, null, 'tick1'), []);
     assert.equal(JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)).tick1.replied, true);
-    channelNames.tick1 = '⚫・ticket-user';
     assert.deepEqual(await run('more', ID.mod2, null, 'tick1'), []); // once only
     assert.deepEqual(await run('hello', ID.mod, null, 'c-general'), []); // not a ticket
     delete channelNames.tick1;
@@ -402,18 +462,18 @@ const cases = [
     l = await run('%pin', ID.mod, null, 'tick1', { ticketPinCategory: 'cat-pin' }); // move only
     assert.equal(l[0], 'edit channel tick1 {"parentId":"cat-pin","reason":"Ticket pinned by mod"}');
     replied(await run('%pin later', ID.mod, null, 'tick1'), /📌 Ticket pinned, renamed to \*\*later\*\*\./); // no category: rename only
-    channelNames.tick1 = '⚫・user'; // the status emoji stays
+    channelNames.tick1 = '🟢・user'; // the status emoji stays
     try {
       l = await run('%pin later', ID.mod, null, 'tick1');
-      assert.equal(l[0], 'edit channel tick1 {"name":"⚫・later","reason":"Ticket pinned by mod"}');
-      channelNames.tick1 = '🟡・user';
-      assert.equal((await run('%pin 🔴・later', ID.mod, null, 'tick1'))[0], 'edit channel tick1 {"name":"🟡・later","reason":"Ticket pinned by mod"}'); // a typed one is replaced
+      assert.equal(l[0], 'edit channel tick1 {"name":"🟢・later","reason":"Ticket pinned by mod"}');
+      channelNames.tick1 = '‼️・user';
+      assert.equal((await run('%pin 🟢・later', ID.mod, null, 'tick1'))[0], 'edit channel tick1 {"name":"‼️・later","reason":"Ticket pinned by mod"}'); // a typed one is replaced
     } finally { delete channelNames.tick1; }
   }],
   ['ticket: only the opener or staff can close it, and only in a ticket', async () => {
-    replied(await run('%c', ID.user, null, 'c-general'), /not a ticket/); // %c = %close
-    replied(await run('%close', ID.admin, null, 'tick1'), /Only the opener or staff/);
-    assert.deepEqual(await run('%CLOSE', ID.mod, null, 'tick1'), ['delete channel tick1']);
+    replied(await run('%tc', ID.user, null, 'c-general'), /not a ticket/);
+    replied(await run('%tcc', ID.admin, null, 'tick1'), /Only the opener or staff/);
+    assert.deepEqual(await run('%TCC', ID.mod, null, 'tick1'), ['delete channel tick1', 'dm user: 🎫 Your ticket in **Test Server** was closed as completed.']); // no reason: still DMs the opener
     assert.deepEqual(JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)), {});
   }],
   ['ticket transcripts: closing saves a forum post with a .txt of every message (paged); if that fails it stays open', async () => {
@@ -431,25 +491,28 @@ const cases = [
     Object.assign(extraChannels, { tick2: ticket });
     try {
       const opts = { ticketTranscriptForum: 'forum1' };
-      replied(await run('%close', ID.mod, null, 'tick2', opts), /Couldn't save the transcript \(the transcript channel is gone or is not a forum\), so the ticket stays open/);
+      replied(await run('%tcc', ID.mod, null, 'tick2', opts), /Couldn't save the transcript \(the transcript channel is gone or is not a forum\), so the ticket stays open/);
       assert(T().tick2, 'still open');
       extraChannels.forum1 = { threads: { createPost: async (o) => posts.push(o) } };
-      assert.deepEqual(await run('%close', ID.mod, null, 'tick2', opts), ['delete channel tick2']);
+      replied(await run('%tc', ID.mod, null, 'tick2', opts), /^reply: ❓ Was it solved\? Close it with `%tcc \[reason\]` .*`%tcn \[reason\]`/); // staff must say which
+      assert(T().tick2, 'still open');
+      assert.deepEqual(await run('%ticket close completed', ID.mod, null, 'tick2', opts), ['delete channel tick2', 'dm user: 🎫 Your ticket in **Test Server** was closed as completed.']);
       assert.deepEqual(fetches.slice(-2), [null, 'm1050']); // 100, then the 50 before the oldest of those
       assert.deepEqual(T(), {});
       const [p] = posts, text = p.message.files[0].data.toString();
       assert.equal(p.name, 'ticket-user');
       assert.deepEqual(p.message.allowedMentions, { parse: [] });
-      assert.match(p.message.content, new RegExp(`^🎫 \\*\\*ticket-user\\*\\* by <@${ID.user}>: my account\\nOpened <t:\\d+:f>, closed <t:\\d+:f> by <@${ID.mod}>\\. 150 message\\(s\\)\\.$`));
+      assert.match(p.message.content, new RegExp(`^🎫 \\*\\*ticket-user\\*\\* by <@${ID.user}>: my account\\nOpened <t:\\d+:f>, closed <t:\\d+:f> by <@${ID.mod}> as completed\\. 150 message\\(s\\)\\.$`));
       assert.equal(p.message.files[0].name, 'ticket-user.txt');
       assert(text.startsWith(`Ticket: #ticket-user\nSubject: my account\nOpened by: user (${ID.user}) at 2026-11-25 12:00:00 UTC\nClosed by: mod (${ID.mod}) at `), text.slice(0, 300));
+      assert(text.includes('\nClosed as: completed\n'), text.slice(0, 300));
       assert(text.includes('\nMessages: 150\n\n[2026-11-25 12:00:00 UTC] user: line 0\n[2026-11-25 12:00:01 UTC] mod: line 1\n'), text.slice(0, 400));
       assert(text.includes('mod: line 3\n    attachment: shot.png https://cdn/shot.png\n[2026-11-25 12:00:04 UTC] user: line 4\n    embed: Embed - text\n'), text);
       assert(text.trimEnd().endsWith('mod: line 149'));
       // Only the bot's welcome in it: closes without a transcript post.
       const real = msgs.splice(0, msgs.length, { id: 'm1', author: { id: 'bot', username: 'Onyx', bot: true }, content: 'welcome', createdAt: new Date(t0), attachments: new Map(), embeds: [] });
       writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ tick2: { owner: ID.user, guild: guild.id } }));
-      assert.deepEqual(await run('%close', ID.mod, null, 'tick2', opts), ['delete channel tick2']);
+      assert.deepEqual(await run('%tcn', ID.mod, null, 'tick2', opts), ['delete channel tick2', 'dm user: 🎫 Your ticket in **Test Server** was closed as not planned.']);
       assert.equal(posts.length, 1);
       msgs.splice(0, msgs.length, ...real);
       // Closing by itself: a failed transcript keeps it open and says so once, not every minute.
@@ -462,18 +525,28 @@ const cases = [
       assert(T().tick2.transcriptError);
       // No forum set: just closes, as before.
       writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ tick2: { owner: ID.user, guild: guild.id } }));
-      assert.deepEqual(await run('%close', ID.user, null, 'tick2'), ['delete channel tick2']);
-      // %c <reason> by staff: closes it and DMs the reason to the opener; the opener's own reason isn't DMed back.
+      assert.deepEqual(await run('%ticket close', ID.user, null, 'tick2'), ['delete channel tick2']); // the opener: no outcome needed
+      // %tcc / %tcn <reason> by staff: closes it and DMs the reason to the opener; the opener's own reason isn't DMed back.
       writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ tick2: { owner: ID.user, guild: guild.id } }));
-      assert.deepEqual(await run('%c noted, thank you', ID.mod, null, 'tick2'), ['delete channel tick2', 'dm user: 🎫 Your ticket in **Test Server** was closed: noted, thank you']);
+      assert.deepEqual(await run('%tcc noted, thank you', ID.mod, null, 'tick2'), ['delete channel tick2', 'dm user: 🎫 Your ticket in **Test Server** was closed as completed: noted, thank you']);
       writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ tick2: { owner: ID.user, guild: guild.id } }));
-      assert.deepEqual(await run('%c all sorted', ID.user, null, 'tick2'), ['delete channel tick2']);
+      assert.deepEqual(await run('%ticket close notplanned not a bug', ID.mod, null, 'tick2'), ['delete channel tick2', 'dm user: 🎫 Your ticket in **Test Server** was closed as not planned: not a bug']);
+      writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ tick2: { owner: ID.user, guild: guild.id } }));
+      assert.deepEqual(await run('%tc all sorted', ID.user, null, 'tick2'), ['delete channel tick2']);
       assert.equal(posts.length, 1);
+      // A ticket opened while another is closing (its transcript can take minutes) isn't forgotten.
+      writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ tick2: { owner: ID.user, guild: guild.id } }));
+      Object.defineProperty(extraChannels, 'tick2', { configurable: true, get() {
+        writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ ...T(), tick3: { owner: ID.mod, guild: guild.id } }));
+        return undefined;
+      } });
+      await run('%tc', ID.user, null, 'tick2');
+      assert.deepEqual(Object.keys(T()), ['tick3']);
     } finally { delete extraChannels.tick2; delete extraChannels.forum1; writeFileSync(process.env.ONYX_TICKET_FILE, '{}'); }
   }],
   ['custom kick/ban messages: shared, placeholders incl. {action} filled, one picked at random', async () => {
     const l = await run(`%k ${ID.user} spam`, ID.mod, null, 'c-general', { kickBanMessages: '\n  {user} was {action} by {mod} ({reason})  \n' });
-    done(l, /^send: user was kicked by mod \(spam\)$/);
+    done(l.slice(0, 4), /^send: user was kicked by mod \(spam\)$/);
     done(await run(`%b ${ID.gone} raid`, ID.mod, null, 'c-general', { kickBanMessages: '{action}: {user}' }), /^send: banned: \d+$/);
     const b = await run(`%b ${ID.gone} raid`, ID.mod, null, 'c-general', { kickBanMessages: '' });
     done(b, /^send: 🔨 Banned \*\*\d+\*\*: raid$/); // blank = default
@@ -601,6 +674,12 @@ const cases = [
     const kw = (keywords, content, extra = {}) => automod.matchRule({ type: 'keyword', keywords, regex: [], allow: [], ...extra }, content);
     assert.equal(kw(['cat'], 'a CAT sat'), 'CAT');
     assert.equal(kw(['cat'], 'catch it'), null); // whole word only
+    { // {git}: GitHub and Malguard's Git instances
+      const re = automod.expandRegex('https://(?!{git}/[\\w-]+/[\\w.-]+)\\S+', { repoScanHosts: 'codeberg.org, git.gtahub.st' });
+      for (const [t, hit] of [['https://git.gtahub.st/VIBox/VIBox', null], ['https://codeberg.org/a/b', null], ['https://github.com/a/b', null], ['https://gitXgtahub.st/a/b', 'https://gitXgtahub.st/a/b'], ['https://git.gtahub.st/', 'https://git.gtahub.st/']]) assert.equal(kw([], t, { regex: [re] }), hit, t);
+      assert.equal(kw([], 'https://codeberg.org/a/b', { regex: [automod.expandRegex('https://(?!{git}/)\\S+', { repoScanHosts: '' })] }), 'https://codeberg.org/a/b'); // emptied list: GitHub only
+      assert(!automod.parseRule({ type: 'keyword', regex: '(?!{git}/)x', block: 'on' }, 'r').error);
+    }
     assert.equal(kw(['cat*'], 'Catapult'), 'Cat');
     assert.equal(kw(['cat*'], 'bobcat'), null);
     assert.equal(kw(['*cat'], 'bobcat!'), null); // suffix must end the word
@@ -612,6 +691,14 @@ const cases = [
     assert.equal(kw(['*cat*'], 'education', { allow: ['education'] }), null);
     assert.equal(kw(['*cat*'], 'education and a cat', { allow: ['education'] }), 'cat'); // other matches still count
     assert.equal(kw([], 'buy n1tro now', { regex: ['n[i1]tro'] }), 'n1tro');
+    { // links with gaps in "://" still count as links
+      const link = (s) => kw([], s, { regex: ['(?:https?://|www\\.)(?!(?:www\\.)?github\\.com/[\\w-]+/[\\w.-]+)\\S+'] });
+      for (const s of ['https  ://release-assets.githubusercontent.com', 'HTTPS : / / evil.com', 'http:// evil.com', 'htt**ps** ://evil.com', 'https：//evil.com', 'ttps://youtu.be/FtTVj6B_8sA', 'tps://evil.com', 'hxxps://evil.com', 'htp://evil.com', 'TTPS : // evil.com']) assert.match(link(s) ?? '', / \(disguised\)$/, s);
+      assert.equal(link('https ://github.com/a/b'), null);
+      assert.equal(link('https: and then // a comment'), null);
+      assert.equal(link('ttps://github.com/a/b'), null);
+      assert.equal(link('ftp stuff and setup://x'), null);
+    }
     { // name rules also undo leet, i/l and u/v swaps, stretched and spaced-out letters; message rules don't
       const nm = (text, type = 'member_name') => automod.matchRule({ type, keywords: ['*epstein*', 'coomer'], regex: ['(?<![a-z])nazi(?![a-z])'], allow: ['*epsteinbarr*'] }, text);
       for (const s of ['Jeffrey Epsteln', '3pst31n', 'EPSTEIIIN', 'e p s t e i n', 'e.p.s.t.e.i.n', 'eps*tein', 'Epste!n', 'Єpst3ln', 'cooooomer', 'c00mer', 'Naz1', 'n a z i']) assert.match(nm(s) ?? '', / \(disguised\)$/, s);
@@ -625,6 +712,11 @@ const cases = [
     assert.equal(kw(['badword'], 'badwєrd'.replace('є', 'o').replace('a', 'а')) && kw(['help'], 'hєlp'), 'help (disguised)'); // Cyrillic є
     assert.equal(kw(['*cat*'], 'еduсation', { allow: ['education'] }), null); // allow list still applies
     assert.equal(kw(['porn', 'cat'], 'Привет γειά café'), null); // ordinary other-alphabet text
+    // markdown markers inside a link or word
+    const links = { regex: ['(?:https?://|www\\.)(?!(?:[\\w-]+\\.)*reddit\\.com(?=[/:?#]|\\s|$))\\S+'], allow: ['https://virustotal.com/*'] };
+    for (const s of ['htt**ps://evil.example/x', 'h__ttps://evil.example', 'ht~~tp://evil.example', 'w||ww.evil.example']) assert.match(kw([], s, links) ?? '', / \(disguised\)$/, s);
+    for (const s of ['htt**ps://reddit.com/r/x', 'https://virustotal.com/gui/**x**', '**bold** text', 'snake_case']) assert.equal(kw([], s, links), null, s);
+    assert.equal(kw(['fitgirl'], 'fit__girl'), 'fitgirl (disguised)');
     const ms = { type: 'mention_spam', mentionLimit: 2 };
     assert.equal(automod.matchRule(ms, '<@1> <@!1> <@&2>'), null); // 2 unique
     assert.equal(automod.matchRule(ms, '<@1> <@2> <@&3>'), '3 mentions (limit 2)');
@@ -676,6 +768,36 @@ const cases = [
       assert.equal(automod.loadRules('200000000000000002').length, 1);
     } finally { automod.saveRules(guild.id, []); automod.saveRules('200000000000000002', []); }
   }],
+  ['pastes: a linked Pastebin paste goes through AutoMod like the message (skip pastes, mention spam aside), then the repo scan as a script', async () => {
+    const ps = await import('./pastes.js'), rs = await import('./reposcan.js');
+    assert.deepEqual(ps.pasteIds('see https://pastebin.com/AbCd1234 and pastebin.com/raw/AbCd1234, www.pastebin.com/dl/ZZzz9999! not pastebin.com/archive or notpastebin.com/AbCd1234'), ['AbCd1234', 'ZZzz9999']);
+    const pastes = { AbCd1234: 'hello\nyou badword\n', Lines001: 'a\n'.repeat(20), Pings001: '<@1> <@2> <@3> <@4>', Mal00001: 'powershell bad stuff' }, got = [];
+    const f0 = ps.paster.fetch;
+    ps.paster.fetch = async (url) => { got.push(url); const t = pastes[url.split('/').pop()]; return t ? { ok: true, headers: new Map([['content-type', 'text/plain; charset=utf-8']]), arrayBuffer: async () => new TextEncoder().encode(t).buffer } : { ok: false, headers: new Map([['content-type', 'text/html']]) }; };
+    const rule = (over) => automod.parseRule({ enabled: 'on', block: 'on', alertChannel: '600000000000000001', ...over }, `r-${over.name}`).rule;
+    automod.saveRules(guild.id, [rule({ name: 'Slurs', keywords: 'badword' }), rule({ name: 'Newlines', regex: '(?:\\n.*){8}', skipPastes: 'on' }), rule({ name: 'Pings', type: 'mention_spam', mentionLimit: '2' })]);
+    try {
+      let l = await run('look https://pastebin.com/AbCd1234', ID.user, null, 'c1');
+      assert.equal(l[0], 'deleted'); // the paste's text matched: the message is gone
+      assert.match(l.find((x) => x.startsWith('send to 600000000000000001')), /flagged <@100000000000000003> in <#c1> \(in the paste they linked, <https:\/\/pastebin.com\/AbCd1234>\) \(blocked the message\)\.\nMatched: `badword`\n> hello\n> you badword/);
+      assert.equal(got[0], 'https://pastebin.com/raw/AbCd1234');
+      assert.deepEqual(await run('pastebin.com/Lines001', ID.user, null, 'c1'), []); // skip pastes: code would trip it
+      assert.deepEqual(await run('pastebin.com/Pings001', ID.user, null, 'c1'), []); // mentions in a paste ping nobody
+      assert.deepEqual(await run('pastebin.com/Gone0000', ID.user, null, 'c1'), []); // no such paste: nothing to judge
+      // Through AutoMod: the repo scan checks it like an attached script.
+      const [l0, rf0, g0] = [rs.scanner.local, rs.scanner.fetch, rs.scanner.gap];
+      Object.assign(rs.scanner, { gap: 0, local: async () => { throw new Error('pastes skip ClamAV/YARA'); },
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({ data: { attributes: { last_analysis_stats: { malicious: 12, suspicious: 0 } } } }) }) });
+      try {
+        const m = { id: 'm8', content: 'run this pastebin.com/Mal00001', author: { id: ID.user, bot: false }, guild, member: members[ID.user], channelId: 'c1', attachments: new Map(),
+          client: { user: { id: ID.bot }, channels: { send: async (id, t) => got.push(`${id}: ${typeof t === 'string' ? t : t.content}`) } }, delete: async () => got.push('deleted') };
+        assert.equal(await ps.checkPastes(m, {}), false);
+        assert.equal(m.pastes[0].path, 'pastebin.com/Mal00001');
+        await rs.checkRepos(m, { repoScan: true, virustotalKey: 'vk', repoScanMalicious: '' });
+        assert(got.includes('deleted') && got.some((x) => x.startsWith('c1: # ❌') && x.includes('`pastebin.com/Mal00001`')), got.join('\n'));
+      } finally { Object.assign(rs.scanner, { local: l0, fetch: rf0, gap: g0 }); rs.fileCache.delete((await import('node:crypto')).createHash('sha256').update(pastes.Mal00001).digest('hex')); } // later tests expect their own cache
+    } finally { ps.paster.fetch = f0; automod.saveRules(guild.id, []); }
+  }],
   ['automod: attachment rule deletes a file-only message with a blocked type; keyword rules ignore it', async () => {
     const files = (name) => ({ attachments: new Map([['a1', { filename: name, url: null }]]) });
     automod.saveRules(guild.id, [automod.parseRule({ name: 'Files', enabled: 'on', type: 'attachment', blockTypes: 'exe', block: 'on', alertChannel: '600000000000000001' }, 'f1').rule,
@@ -699,6 +821,14 @@ const cases = [
       assert.equal((await run('fluxer.gg/ours', ID.user, null, 'c1', { ownLinks: false }))[0], 'deleted'); // toggled off
     } finally { automod.saveRules(guild.id, []); delete guild.fetchInvite; }
   }],
+  ['automod: ignores ticket channels (toggle)', async () => {
+    automod.saveRules(guild.id, [automod.parseRule({ name: 'Slurs', enabled: 'on', keywords: 'badword', block: 'on' }, 'k2').rule]);
+    writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ c1: { owner: ID.user, guild: guild.id } }));
+    try {
+      assert.deepEqual(await run('badword', ID.user, null, 'c1'), []);
+      assert.equal((await run('badword', ID.user, null, 'c1', { automodIgnoreTickets: false }))[0], 'deleted'); // toggled off
+    } finally { automod.saveRules(guild.id, []); writeFileSync(process.env.ONYX_TICKET_FILE, '{}'); }
+  }],
   ['automod: warn (with automatic actions), kick, ban', async () => {
     const rule = (over) => automod.parseRule({ name: 'Scam', enabled: 'on', keywords: 'scamlink', block: 'on', ...over }, 'r2').rule;
     const warnsOf = (id) => JSON.parse(readFileSync(process.env.ONYX_WARN_FILE, 'utf8'))[`${guild.id}:${id}`] ?? [];
@@ -721,6 +851,11 @@ const cases = [
       l = await run('scamlink', ID.repeat, null, 'c1', { autoActions: `${n} ban` });
       assert.equal(l.filter((x) => x.startsWith('ban') || x.startsWith('kick')).length, 1, l);
       assert(l.some((x) => x.startsWith('ban')), l);
+      // %l names what did it, not @Onyx: the rule, and the automatic action it led to.
+      const h = (await run(`%l ${ID.repeat}`, ID.mod, null, 'c1')).join('\n');
+      assert.match(h, /\d+\. <t:\d+:d> by \*\*AutoMod: Scam\*\*: no scams/, h);
+      assert.match(h, /🔨 banned by \*\*Automatic: \d+ warnings \(AutoMod: Scam\)\*\*/, h);
+      assert(!h.includes(`<@${ID.bot}>`), h);
     } finally { automod.saveRules(guild.id, []); }
   }],
   ['automod: runs an alias, with escalation; unknown alias is reported', async () => {
@@ -733,7 +868,7 @@ const cases = [
       automod.saveRules(guild.id, [rule()]);
       let l = await run('spamword', ID.admin, null, 'c1', opts); // a fresh user: 1st violation
       assert(l.includes('timeout admin 3600000ms (AutoMod: Spam)'), l);
-      assert(l.includes('dm admin: 🔇 You were timed out in **Test Server** for 1h: Automod spam (violation #1)'), l);
+      assert(l.includes('dm admin: 🔇 You were timed out in **Test Server** for 1h: Automod spam (1/2)'), l);
       assert.match(l.at(-1), /\(alias am: timed out for 1h\)/);
       l = await run('spamword', ID.admin, null, 'c1', opts); // 2nd: ban
       assert(l.includes('ban 100000000000000004 (AutoMod: Spam) purge 7200s'), l);
@@ -745,7 +880,7 @@ const cases = [
       assert.equal(automod.parseRule({ name: 'x', keywords: 'x', alias: 'kick Ads; ban;' }, 'id').rule.alias, 'kick Ads; ban;'); // case kept
       automod.saveRules(guild.id, [rule({ alias: 'kick Unsolicited advertising; ban;' })]);
       l = await run('spamword', ID.mod2, null, 'c1', opts);
-      assert(l.includes('dm mod2: 👢 You were kicked from **Test Server** by AutoMod: Unsolicited advertising (violation #1)'), l);
+      assert(l.includes('dm mod2: 👢 You were kicked from **Test Server** by AutoMod: Unsolicited advertising (1/2)'), l);
       assert.match(l.at(-1), /\(action: kicked\)/);
       l = await run('spamword', ID.mod2, null, 'c1', opts);
       assert.match(l.at(-1), /\(action: banned\)/);
@@ -854,6 +989,27 @@ const cases = [
     replied(await run('%u', ID.mod2, null, 'c1'), /kicking \*\*repeat\*\*/);
     replied(await run('%u', ID.mod2, null, 'c1'), /Nothing to undo/);
   }],
+  ['%u <user> <number…>: undoes those warnings as numbered by %l, with what they led to; bad numbers undo nothing', async () => {
+    const k = `${guild.id}:${ID.inv}`, read = (f) => JSON.parse(readFileSync(f));
+    const reasons = () => (read(process.env.ONYX_WARN_FILE)[k] ?? []).map((w) => w.reason);
+    const saved = readFileSync(process.env.ONYX_WARN_FILE, 'utf8');
+    writeFileSync(process.env.ONYX_WARN_FILE, JSON.stringify({ [k]: [{ reason: 'automod', by: ID.bot, at: '2026-01-01T00:00:00.000Z' }] })); // not in the undo history
+    try {
+      await run(`%w ${ID.inv} one`, ID.mod, null, 'c1', { autoActions: '2 timeout 1h' });
+      for (const [r, by] of [['two', ID.mod2], ['three', ID.mod], ['four', ID.mod2]]) await run(`%w ${ID.inv} ${r}`, by, null, 'c1'); // neighbours by different mods: they can share a millisecond here
+      for (const bad of ['9', '1 9', '0', '1 x', '1.5']) replied(await run(`%u ${ID.inv} ${bad}`, ID.mod, null, 'c1'), /Nothing undone: .*1 to 5/);
+      assert.equal(reasons().length, 5);
+      assert.deepEqual(await run(`%u ${ID.inv} 2, #4 2`, ID.mod, null, 'c1'), ['timeout inv nullms (mod: undo)', 'deleted', 'send: ↩️ Removed warning #2 for **inv** and lifted the automatic timeout.\n↩️ Removed warning #4 for **inv**.']);
+      assert.deepEqual(reasons(), ['automod', 'two', 'four']);
+      assert(!Object.values(read(process.env.ONYX_UNDO_FILE)).flat().some((r) => r.target === ID.inv && r.action === 'w' && r.auto), 'out of the undo history');
+      assert.deepEqual(await run('%u 1', ID.mod, ID.inv, 'c1'), ['deleted', 'send: ↩️ Removed warning #1 for **inv**.']); // by reply
+      replied(await run(`%u ${ID.mod} 1`, ID.mod, null, 'c1'), /can't moderate yourself/);
+      replied(await run(`%u ${ID.admin} 1`, ID.mod, null, 'c1'), /equal to or above you/);
+      assert.deepEqual(await run(`%u ${ID.inv} 1`, ID.user, null, 'c1'), ['deleted']); // needs Moderate Members
+      await run(`%u ${ID.inv} 1 2`, ID.mod, null, 'c1');
+      replied(await run(`%u ${ID.inv} 1`, ID.mod, null, 'c1'), /has no warnings/);
+    } finally { writeFileSync(process.env.ONYX_WARN_FILE, saved); }
+  }],
   ['chains: ; and & always run, && only after success, || only after failure; reasons with & stay whole', async () => {
     let l = await run(`%w ${ID.inv} Tom & Jerry; %m ${ID.inv} 1m x`, ID.mod, null, 'c1');
     assert(l.some((x) => x.includes('Warned **inv**') && x.includes('Tom & Jerry')), l);
@@ -946,21 +1102,21 @@ const cases = [
     const opts = { actionAliases: 'z = warn Spamming; mute 1h; kick' };
     const m = (c) => run(c, ID.mod2, null, 'c1', opts);
     let l = await m(`%a ${ID.repeat} z`);
-    done(l, /Warned \*\*repeat\*\*.*: Spamming \(violation #1\)/);
+    done(l, /Warned \*\*repeat\*\*.*: Spamming \(1\/3\)/);
     l = await m(`%az ${ID.repeat}`);
-    assert(l.includes('timeout repeat 3600000ms (mod2: Spamming (violation #2))'), JSON.stringify(l));
+    assert(l.includes('timeout repeat 3600000ms (mod2: Spamming (2/3))'), JSON.stringify(l));
     assert.deepEqual(await m('%u'), ['timeout repeat nullms (mod2: undo)', 'deleted', 'send: ↩️ Lifted the timeout on **repeat**.']);
     l = await m(`%az ${ID.repeat}`); // undone, so #2 again
-    assert(l.includes('timeout repeat 3600000ms (mod2: Spamming (violation #2))'), JSON.stringify(l));
+    assert(l.includes('timeout repeat 3600000ms (mod2: Spamming (2/3))'), JSON.stringify(l));
     l = await m(`%w ${ID.repeat} z`); // as a reason: counts, but stays a warn
-    done(l, /Warned.*: Spamming \(violation #3\)/);
+    done(l, /Warned.*: Spamming \(3\/3\)/);
     l = await m(`%az ${ID.repeat}`);
-    assert(l.includes('kick repeat (mod2: Spamming (violation #4))'), JSON.stringify(l)); // past the last step: the last step
+    assert(l.includes('kick repeat (mod2: Spamming (4/3))'), JSON.stringify(l)); // past the last step: the last step
     l = await m(`%az ${ID.user}`); // per user
-    done(l, /Warned \*\*user\*\*.*\(violation #1\)/);
+    done(l, /Warned \*\*user\*\*.*\(1\/3\)/);
     members[ID.repeat].kickable = false; // a failed action doesn't count
     try { replied(await m(`%az ${ID.repeat}`), /can't do that/); } finally { members[ID.repeat].kickable = true; }
-    assert((await m(`%az ${ID.repeat}`)).includes('kick repeat (mod2: Spamming (violation #5))'));
+    assert((await m(`%az ${ID.repeat}`)).includes('kick repeat (mod2: Spamming (5/3))'));
   }],
   ['%rn / rename action: {rand} {display} {user}, quoted name + reason DMs, needs Manage Nicknames, undo, aliases, AutoMod', async () => {
     const u = members[ID.user], perms = members[ID.mod].permissions;
@@ -976,6 +1132,12 @@ const cases = [
       assert.match(l[0], /^nick user [A-Z][a-z]+[A-Z][a-z]+$/, l);
       assert(l.some((x) => /^dm user: ✏️ Your nickname in \*\*Test Server\*\* was changed to \*\*[A-Za-z]+\*\*: Bad name$/.test(x)), l);
       assert.deepEqual(await run('%u'), ['nick user Uzi (user) muted', 'deleted', 'send: ↩️ Renamed **user** back to **Uzi (user) muted**.']);
+      l = await run(`%rnd ${ID.user}`);
+      assert.match(l[0], /^nick user [A-Z][a-z]+[A-Z][a-z]+$/, l);
+      assert(!l.some((x) => x.startsWith('dm')), l);
+      l = await run('%randomize Rude name', ID.mod, ID.user); // as a reply, with a reason
+      assert.match(l[0], /^nick user [A-Z][a-z]+[A-Z][a-z]+$/, l);
+      assert(l.some((x) => /^dm user: .*: Rude name$/.test(x)), l);
       assert.deepEqual(await run(`%ren ${ID.user}`), ['nick user null', 'send: ✏️ Removed the nickname of **user**.', 'deleted']);
       // As actions: quoted first name then a reason; a later step's whole text is the name.
       const p = parseActionAliases('n = rename "{user} (rn)" Bad name; rename {display} the 2nd; rename ""\nbad = rename\nbad2 = warn x; rename "a" b');
@@ -986,7 +1148,7 @@ const cases = [
       const opts = { actionAliases: 'n = rename "{user} (rn)" Bad name; rename {display} the 2nd' };
       l = await run(`%an ${ID.user}`, ID.mod, null, 'c1', opts);
       assert.equal(l[0], 'nick user user (rn)', l);
-      assert(l.includes('dm user: ✏️ Your nickname in **Test Server** was changed to **user (rn)**: Bad name (violation #1)'), l);
+      assert(l.includes('dm user: ✏️ Your nickname in **Test Server** was changed to **user (rn)**: Bad name (1/2)'), l);
       assert.equal((await run(`%an ${ID.user}`, ID.mod, null, 'c1', opts))[0], 'nick user Uzi the 2nd');
       // AutoMod: the rule's own actions.
       automod.saveRules(guild.id, [automod.parseRule({ name: 'Nm', enabled: 'on', keywords: 'renameme', alertChannel: '600000000000000001', alias: 'rename {rand} Rude' }, 'r9').rule]);
@@ -998,9 +1160,9 @@ const cases = [
   ['alias escalation: expired violations stop counting', async () => {
     const opts = { actionAliases: 'y = warn Rude; kick; expires 1h' };
     writeFileSync(process.env.ONYX_VIOLATION_FILE, JSON.stringify({ [`${guild.id}:${ID.repeat}:y`]: [new Date(Date.now() - 2 * 3600e3).toISOString()] }));
-    done(await run(`%ay ${ID.repeat}`, ID.mod2, null, 'c1', opts), /Warned.*\(violation #1\)/);
+    done(await run(`%ay ${ID.repeat}`, ID.mod2, null, 'c1', opts), /Warned.*\(1\/2\)/);
     assert.equal(JSON.parse(readFileSync(process.env.ONYX_VIOLATION_FILE))[`${guild.id}:${ID.repeat}:y`].length, 1); // old one pruned
-    assert((await run(`%ay ${ID.repeat}`, ID.mod2, null, 'c1', opts)).includes('kick repeat (mod2: Rude (violation #2))'));
+    assert((await run(`%ay ${ID.repeat}`, ID.mod2, null, 'c1', opts)).includes('kick repeat (mod2: Rude (2/2))'));
   }],
   ['%n / %note: silent private note, no DM; undo removes it; not a warning', async () => {
     const warnsBefore = JSON.stringify(JSON.parse(readFileSync(process.env.ONYX_WARN_FILE)));
@@ -1044,6 +1206,16 @@ const cases = [
     e(24, { changes: [{ key: 'nick', newValue: 'x' }] }); // not a timeout
     e(22, { userId: ID.bot }); // the bot's own actions are logged by its commands
     assert.deepEqual(A().map((a) => [a.action, a.dur, a.by, a.names]), [['b', undefined, ID.mod, ['raider']], ['k', undefined, ID.mod, undefined], ['ub', undefined, ID.mod, undefined], ['t', '1h', ID.mod, undefined], ['ut', undefined, ID.mod, undefined]]);
+    e(25, { changes: [{ key: 'roles', oldValue: ['r1', 'r2'], newValue: ['r2', 'r3'] }] }); // role given and taken in Fluxer
+    e(25, { userId: ID.bot, changes: [{ key: 'roles', oldValue: [], newValue: ['r4'] }] }); // ours: logged by %ra itself
+    assert.deepEqual(A().slice(5).map((a) => [a.action, a.roles, a.by]), [['ra', ['r3'], ID.mod], ['rr', ['r1'], ID.mod]]);
+  }],
+  ['staff leaving is reported in the alert channel with their staff roles, pinging nobody; other members are not', async () => {
+    const sent = [], client = { channels: { send: async (id, m) => sent.push([id, m]) } };
+    const roles = new Map([['adm', { id: 'adm', name: 'Admin', permissions: { bitfield: 8n } }], ['fan', { id: 'fan', name: 'Fan', permissions: { bitfield: 0n } }]]);
+    const leave = (id, roleIds, opts = { nukeAlert: 'c-alert' }) => staffLeft({ id, user: { username: 'u' + id }, guild: { id: guild.id, roles }, roles: { roleIds } }, client, opts);
+    await leave('100000000000000078', ['adm', 'fan']); await leave('100000000000000079', ['fan']); await leave('100000000000000080', undefined); await leave('100000000000000081', ['adm'], {});
+    assert.deepEqual(sent, [['c-alert', { content: '🚪 **Staff left:** <@100000000000000078> (u100000000000000078) left or was removed from the server. They had: **Admin**.', allowedMentions: { parse: [] } }]]);
   }],
   ['%l shows timeouts, kicks, bans and unbans from commands and AutoMod; undo takes them off', async () => {
     const A = () => JSON.parse(readFileSync(process.env.ONYX_ACTION_FILE))[`${guild.id}:${ID.user}`] ?? [];
@@ -1057,8 +1229,8 @@ const cases = [
     try { await run('zzbad', ID.user, null, 'c1'); } finally { automod.saveRules(guild.id, []); }
     assert.deepEqual(A().slice(n).map(({ action, dur, reason, by }) => [action, dur, reason, by]), [['t', '5m', 'AutoMod: Bad', ID.bot]]);
   }],
-  ['automod member name rules: username, display name or nickname get a random nickname and a DM instead of a kick; message rules and names stay apart', async () => {
-    const rule = (over) => automod.parseRule({ name: 'Names', type: 'member_name', enabled: 'on', regex: 'free\\s*nitro', block: 'on', alertChannel: '600000000000000001', kick: 'on', ...over }, 'r7').rule;
+  ['automod member name rules: username, display name or nickname get a random nickname and a DM, or a ticked kick/ban; message rules and names stay apart', async () => {
+    const rule = (over) => automod.parseRule({ name: 'Names', type: 'member_name', enabled: 'on', regex: 'free\\s*nitro', block: 'on', alertChannel: '600000000000000001', alias: 'kick Bad name', ...over }, 'r7').rule;
     assert.equal(rule().block, false); // nothing to delete
     const client = { user: { id: ID.bot }, channels: { send: async (id, t) => log.push(`send to ${id}: ${quiet(t)}`) } };
     const u = members[ID.user], saved = { ...u.user };
@@ -1085,9 +1257,18 @@ const cases = [
       const edit = u.edit;
       u.user.globalName = 'free nitro'; u.edit = async () => { throw new Error('Missing Permissions'); };
       try { log = []; await automod.checkName(u, client); } finally { u.edit = edit; delete u.user.globalName; }
-      assert(log.includes('kick user (AutoMod: Names)'), log); // couldn't rename: kicked as before
-      assert.match(log.at(-1), /\(couldn't rename .*, kicked\)/);
+      assert(log.includes('kick user (AutoMod: Names)'), log); // couldn't rename: the alias's kick happens
+      assert.match(log.at(-1), /\(couldn't rename .*, action: kicked\)/);
       u.user.globalName = 'free nitro';
+      automod.saveRules(guild.id, [rule({ alias: '', ban: 'on' })]);
+      log = []; await automod.checkName(u, client);
+      assert(!log.some((x) => x.startsWith('nick')) && log.some((x) => x.startsWith('ban')), log); // Ban ticked: banned, not renamed
+      assert.match(automod.parseRule({ name: 'x', keywords: 'x', ban: 'on', newerThan: 'soon' }, 'id').error, /Account age/);
+      automod.saveRules(guild.id, [rule({ newerThan: '7d' })]);
+      log = []; assert.equal(await automod.checkName(u, client), 0); // an old account: a new-accounts rule skips it
+      automod.saveRules(guild.id, [rule({ newerThan: '99999w' })]);
+      log = []; assert.equal(await automod.checkName(u, client), 1);
+      delete u.nick; // the rename it gave
       assert.deepEqual(await run('free nitro', ID.user, null, 'c1'), []); // a name rule doesn't check messages
       automod.saveRules(guild.id, [{ ...rule(), type: 'keyword' }]);
       log = []; await automod.checkName(u, client);
@@ -1098,6 +1279,58 @@ const cases = [
       try { log = []; await automod.checkName(u, client); } finally { u.roles = roles; }
       assert.deepEqual(log, []); // exempt role
     } finally { u.user = saved; automod.saveRules(guild.id, []); }
+  }],
+  ['comment threads: a post pinging a role, @everyone or @here in a picked channel gets a "Comments" thread', async () => {
+    const { commentThread } = await import('./bot.js');
+    const made = [], post = (channelId, mentions = {}) => ({ channelId, mentionEveryone: false, mentionRoles: [], ...mentions, startThread: async (o) => made.push(`${channelId} ${o.name} ${o.rateLimitPerUser} ${o.autoArchiveDuration}`) });
+    const opts = { commentChannels: '700000000000000001,700000000000000002' };
+    await commentThread(post('700000000000000001', { mentionEveryone: true }), opts); // @everyone / @here
+    await commentThread(post('700000000000000002', { mentionRoles: ['300000000000000001'] }), opts); // a role
+    await commentThread(post('700000000000000001'), opts); // no ping
+    await commentThread(post('700000000000000003', { mentionEveryone: true }), opts); // not picked
+    await commentThread(post('700000000000000001', { mentionEveryone: true }), {}); // off
+    assert.deepEqual(made, ['700000000000000001 Comments 600 60', '700000000000000002 Comments 600 60']); // 10 minutes by default; hidden after 1h (locks at 30m)
+    made.length = 0;
+    await commentThread(post('700000000000000001', { mentionEveryone: true }), { ...opts, commentSlowmode: '30s' });
+    await commentThread(post('700000000000000001', { mentionEveryone: true }), { ...opts, commentSlowmode: 'off' });
+    assert.deepEqual(made, ['700000000000000001 Comments 30 60', '700000000000000001 Comments 0 60']);
+    // Members can see the channel but not send: the thread's first message says so (unless turned off).
+    const G = '200000000000000079', said = [];
+    const guild = (deny) => ({ id: G, roles: new Map([[G, { permissions: { bitfield: P.ViewChannel | P.SendMessages } }]]),
+      channels: new Map([['700000000000000001', { permissionOverwrites: { toJSON: () => [{ id: G, allow: '0', deny: String(deny) }] } }]]) });
+    const warned = async (deny, o = opts) => { said.length = 0; await commentThread({ ...post('700000000000000001', { mentionEveryone: true }), guild: guild(deny), startThread: async () => ({ send: async (t) => said.push(t.content) }) }, o); return said; };
+    assert.match((await warned(P.SendMessages))[0], /^⚠️ Members who can see <#700000000000000001> don't have the Send Messages permission/);
+    assert.deepEqual(await warned(0n), []); // they can send: nothing said
+    assert.deepEqual(await warned(P.ViewChannel), []); // they can't see it: nothing to comment on
+    assert.deepEqual(await warned(P.SendMessages, { ...opts, commentWarn: false }), []); // turned off
+  }],
+  ['comment threads lock once nobody has posted for the lock time (30m by default; off for never)', async () => {
+    const { lockIdleThreads, hideAfter } = await import('./bot.js');
+    assert.deepEqual([30 * 60e3, 3600e3, 2 * 3600e3, 2 * 864e5, 5 * 864e5, 30 * 864e5, 0].map(hideAfter), [60, 60, 1440, 4320, 10080, 10080, 10080]); // shortest not shorter; off: a week
+    const t0 = Date.parse('2026-11-27T12:00:00Z'), idAt = (ms) => String((BigInt(ms) - 1420070400000n) << 22n);
+    const edits = [], thread = (id, o) => ({ id, ownerId: ID.bot, parentId: '700000000000000001', locked: false, lastMessageId: null, ...o, edit: async (e) => edits.push(`${id} ${e.locked} ${e.archived}`) });
+    const threads = [thread(idAt(t0 - 40 * 60e3)), thread(idAt(t0 - 2 * 3600e3), { lastMessageId: idAt(t0 - 10 * 60e3) }), // quiet 40m: locked; old but posted 10m ago: not yet
+      thread(idAt(t0 - 3600e3), { locked: true }), thread(idAt(t0 - 3600e3), { ownerId: ID.user }), thread(idAt(t0 - 3600e3), { parentId: '700000000000000009' })]; // already locked, not ours, not a comment channel
+    const c = { user: { id: ID.bot }, guilds: new Map([['g1', { id: 'g1', fetchActiveThreads: async () => ({ threads }) }]]) };
+    const opts = { commentChannels: '700000000000000001' };
+    await lockIdleThreads(c, { g1: opts }, t0);
+    assert.deepEqual(edits, [`${threads[0].id} true true`]);
+    edits.length = 0;
+    await lockIdleThreads(c, { g1: { ...opts, commentLock: '5m' } }, t0);
+    assert.deepEqual(edits, [`${threads[0].id} true true`, `${threads[1].id} true true`]);
+    edits.length = 0;
+    await lockIdleThreads(c, { g1: { ...opts, commentLock: 'off' } }, t0);
+    await lockIdleThreads(c, { g1: {} }, t0); // no comment channels
+    assert.deepEqual(edits, []);
+  }],
+  ['web UI access: owners and Administrators of a community can edit it; nobody else', async () => {
+    const { adminGuilds } = await import('./bot.js');
+    const mem = (admin) => ({ permissions: new Set(admin ? [P.Administrator] : [P.ModerateMembers]) });
+    const g = (id, ownerId, members, resolve = async () => { throw Object.assign(new Error('Unknown Member'), { statusCode: 404 }); }) => ({ id, ownerId, members: Object.assign(new Map(members), { resolve }) });
+    const U = '100000000000000091', guilds = [g('g1', U, []), g('g2', '1', [[U, mem(true)]]), g('g3', '1', [[U, mem(false)]]), g('g4', '1', [], async (id) => (id === U ? mem(true) : Promise.reject(Object.assign(new Error('Unknown Member'), { statusCode: 404 })))), g('g5', '1', [])];
+    assert.deepEqual(await adminGuilds(U, guilds), ['g1', 'g2', 'g4']); // owner, Administrator (cached or fetched); not Moderate Members, not a member
+    assert.deepEqual(await adminGuilds('100000000000000092', guilds), []);
+    assert.deepEqual(await adminGuilds('not-an-id', guilds), []);
   }],
   ['notifications: look-alike names, impersonation, ban evasion, returning members, raids', async () => {
     const nt = await import('./notify.js');
@@ -1114,17 +1347,34 @@ const cases = [
     join(mk('100000000000000074', 'fine'));
     let l = nt.loadNotifications(G);
     assert.deepEqual(l.map((n) => [n.type, n.user, n.other]), [['impersonation', '100000000000000072', staff.id], ['impersonation', '100000000000000073', staff.id]]);
+    { // impersonationRoles: only those roles' members (plus the owner and bots) are protected
+      const G2 = '200000000000000078', helper = { ...mk('100000000000000083', 'HelperAnna'), roles: { roleIds: ['300000000000000091'] } };
+      const g2 = { id: G2, ownerId: '1', members: new Map([[staff.id, staff], [helper.id, helper]]) };
+      const opts = { impersonationRoles: '300000000000000091' };
+      nt.checkMember({ ...mk('100000000000000084', 'helperanna'), guild: g2 }, true, opts);
+      nt.checkMember({ ...mk('100000000000000085', 'c00lmod'), guild: g2 }, true, opts); // staff without the role: not protected now
+      nt.checkMember({ ...mk('100000000000000086', 'helperanna'), guild: g2 }, true); // no roles picked: staff only, as before
+      assert.deepEqual(nt.loadNotifications(G2).map((n) => [n.user, n.other]), [['100000000000000084', helper.id]]);
+    }
     const { logAction } = await import('./bot.js');
     logAction(G, '100000000000000075', { action: 'b', reason: 'x', by: ID.mod, names: ['Spammer99'] });
     logAction(G, '100000000000000076', { action: 'b', reason: 'x', by: ID.mod, names: ['unbanned1'] });
     logAction(G, '100000000000000076', { action: 'ub', reason: 'x', by: ID.mod });
     logAction(G, '100000000000000078', { action: 'k', reason: 'x', by: ID.mod });
+    logAction(G, '100000000000000087', { action: 'b', reason: 'x', by: ID.mod, names: ['John', 'lol'] });
+    assert.equal(nt.banEvasion(G, '100000000000000088', ['john', 'Lol']), null); // common names: not ban evasion
     join(mk('100000000000000079', 'spammer_99'));
     join(mk('100000000000000080', 'unbanned1')); // unbanned since: fine
     join(mk('100000000000000078', 'back'));
     l = nt.loadNotifications(G).slice(2);
     assert.deepEqual(l.map((n) => [n.type, n.user, n.other]), [['ban_evasion', '100000000000000079', '100000000000000075'], ['returning', '100000000000000078', undefined]]);
     assert.match(l[1].text, /1 kick/);
+    { // %l's card shows it too
+      const { userCard } = await import('./bot.js');
+      const card = (id, username) => userCard({ id: G, members: g.members }, id, null, { id, username }).fields.at(-1);
+      assert.match(card('100000000000000079', 'spammer_99').value, /looks like "Spammer99".*100000000000000075/);
+      assert.equal(card('100000000000000080', 'unbanned1').name, 'Record');
+    }
     // Onyx's own timeouts and kicks (AutoMod, name rules) don't make a returning member; its bans do.
     g.members.me = { id: ID.bot };
     logAction(G, '100000000000000081', { action: 'k', reason: 'Impersonation name: change your name before you rejoin', by: ID.bot });
@@ -1136,6 +1386,12 @@ const cases = [
     delete g.members.me;
     for (let i = 0; i < 12; i++) join(mk(`1000000000000009${String(i).padStart(2, '0')}`, `raider${i}`));
     assert.equal(nt.loadNotifications(G).filter((n) => n.type === 'raid').length, 1); // once, then quiet
+    { // a big community that usually gets 5 joins a minute: 12 in a minute is normal there (needs 25)
+      const G3 = '200000000000000079', { onJoin } = await import('./insights.js');
+      for (let i = 0; i < 5 * 7 * 1440; i++) onJoin(G3);
+      for (let i = 0; i < 12; i++) nt.checkMember({ ...mk(`1000000000000008${String(i).padStart(2, '0')}`, `newbie${i}`), guild: { ...g, id: G3 } }, true);
+      assert.equal(nt.loadNotifications(G3).filter((n) => n.type === 'raid').length, 0);
+    }
     // Reaction spam: 10 different messages in a minute, in channels @everyone can write in.
     const SEND = P.ViewChannel | P.SendMessages, ow = (deny) => ({ toJSON: () => (deny ? [{ id: G, allow: '0', deny: String(P.SendMessages) }] : []) });
     g.roles = new Map([[G, { permissions: { bitfield: SEND } }]]);
@@ -1220,6 +1476,9 @@ const cases = [
       assert.equal(n, 3); // late, fine, the command; not the old one, the bot's or the one handled live
       assert.deepEqual(log.filter((x) => x.startsWith('deleted')), ['deleted 900000000000000004']);
       assert(!log.some((x) => x.startsWith('kick')), log);
+      log = []; // bounded re-check: stops before `until`, so the late bad message isn't touched
+      assert.equal(await catchUp({ guilds: new Map([[guild.id, g]]) }, {}, '900000000000000002', new Set(), '900000000000000004'), 1);
+      assert(!log.some((x) => x.startsWith('deleted')), log);
     } finally { automod.saveRules(guild.id, []); }
   }],
   ['forwards pick the user: the comment after a forward, a reply to a forward; once, for 2 minutes, per mod and channel', async () => {
@@ -1272,8 +1531,8 @@ const cases = [
       const members0 = guild.members.values;
       guild.members.values = () => [{ user: { id: ID.mod2, username: 'mod2', discriminator: '0002', globalName: null }, nick: 'Fresh Nick' }][Symbol.iterator]();
       try { assert.equal(who(await run('%l "fresh nick"', ID.mod, null, 'c1')), ID.mod2); } finally { guild.members.values = members0; } // cached nickname not in the search index
-      replied(await run('%l nobody', ID.mod, null, 'c1'), /No member is called \*\*nobody\*\*/);
-      replied(await run('%l Onyx#0000', ID.mod, null, 'c1'), /No member is called \*\*Onyx#0000\*\*/);
+      replied(await run('%l nobody', ID.mod, null, 'c1'), /No member or banned user is called \*\*nobody\*\*/);
+      replied(await run('%l Onyx#0000', ID.mod, null, 'c1'), /No member or banned user is called \*\*Onyx#0000\*\*/);
       pick = { emoji: '2️⃣', by: ID.mod };
       let l = await run('%l onyx', ID.mod, null, 'c1'); // username Onyx and display name onyx
       assert.equal(who(l), ID.user);
@@ -1327,7 +1586,7 @@ const cases = [
     assert.match(l[0], /\*\*Notes\*\*\n(\d+\. .*\n)?\d+\. <t:\d+:d> by <@100000000000000007>: private thing$/);
     assert.equal(l[1], 'deleted');
     l = await run('%history', ID.mod2, ID.gone, 'c1'); // by reply, user who left
-    assert.match(l[0], /^send: .*0 warning\(s\), \d+ other action\(s\), 1 note\(s\)\n\*\*Timeouts, kicks and bans\*\*\n• <t:\d+:d> 🔨 banned by <@\d+>: /);
+    assert.match(l[0], /^send: .*0 warning\(s\), \d+ other action\(s\), 1 note\(s\)\n\*\*Timeouts, kicks, bans and roles\*\*\n• <t:\d+:d> 🔨 banned by <@\d+>: /);
     assert.deepEqual(await run(`%log ${ID.repeat}`, ID.user, null, 'c1'), ['deleted']); // non-mods: silently deleted
     const { historyText } = await import('./bot.js');
     const notes = JSON.parse(readFileSync(process.env.ONYX_NOTE_FILE));
@@ -1347,6 +1606,38 @@ const cases = [
   }],
   ['insights: counts joins, leaves, messages, active members and busiest channels; saves to file', async () => {
     const ins = await import('./insights.js');
+    ins.onMessage(guild.id, 'c1', ID.repeat); ins.onMessage(guild.id, 'c2', ID.repeat);
+    assert.deepEqual({ ...ins.userMessages(guild.id, ID.repeat), since: null }, { today: 2, week: 2, month: 2, all: 2, since: null }); // per member, any channel
+    assert.match((await run(`%l ${ID.repeat}`, ID.mod, null, 'c1')).join('\n'), /\*\*Messages sent\*\*\n• 2 today · 2 in the last 7 days · 2 in the last 30 days · 2 in total \(counted since <t:\d+:d>\)/);
+    assert.equal(ins.userMessages(guild.id, ID.user).all, 0);
+    // Staff get a second embed with their moderation stats; members don't.
+    await run(`%l ${ID.mod}`, ID.mod, null, 'c1');
+    const stats = lastEmbeds[1]?.fields;
+    assert.equal(lastEmbeds.length, 2);
+    assert(stats.some((f) => f.name === 'Timeouts' && /^\d+ \(\d+ in 30d\)$/.test(f.value)) && stats.find((f) => f.name === 'Total actions').value !== '0 (0 in 30d)', JSON.stringify(stats));
+    assert.equal(stats.find((f) => f.name === 'Active in chat').value, '0m today · 0m in 7d · 0m in 30d · 0m in 90d');
+    assert.equal(stats.find((f) => f.name === 'Usually online').value, 'Not tracked yet');
+    // Active time: each activity counts 5 min, overlaps merged: 0, +1 min, +20 min -> 5 + 1 + 5 = 11 min.
+    const t0 = Date.now() - 30 * 60e3;
+    for (const t of [t0, t0 + 60e3, t0 + 21 * 60e3, t0 + 21 * 60e3]) ins.onModActivity(guild.id, ID.mod, t);
+    assert.equal(ins.modTime(guild.id, ID.mod).active.today, 11 * 60e3);
+    await run(`%l ${ID.mod}`, ID.mod, null, 'c1');
+    // Online: 3 polls this hour with the mod online -> 15 min, active 11 of 15 = 73%; online every poll this hour only.
+    for (let i = 0; i < 3; i++) ins.onPresence(guild.id, [ID.mod, ID.user]);
+    assert(ins.trackedStaff(guild.id).includes(ID.mod));
+    await run(`%l ${ID.mod}`, ID.mod, null, 'c1');
+    const f = (n) => lastEmbeds[1].fields.find((x) => x.name === n).value, h = new Date().getUTCHours();
+    assert.match(f('Active in chat'), /^11m today · 11m in 7d/);
+    assert.match(f('Online'), /^15m today/);
+    assert.equal(f('Active while online (30d)'), '73%');
+    const ts = (x) => Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate(), x) / 1000;
+    assert.equal(f('Usually online'), `<t:${ts(h)}:t>–<t:${ts((h + 1) % 24)}:t>`);
+    const { usualHours } = await import('./bot.js'), hrs = Array(24).fill(0);
+    hrs[22] = hrs[23] = hrs[0] = 1; hrs[5] = 0.6; hrs[6] = null;
+    assert.equal(usualHours(hrs), `<t:${ts(5)}:t>–<t:${ts(6)}:t>, <t:${ts(22)}:t>–<t:${ts(1)}:t>`); // 22:00-01:00 wraps past midnight
+    assert.equal(usualHours(Array(24).fill(0.1)), 'Under half the time at any hour');
+    await run(`%l ${ID.repeat}`, ID.mod, null, 'c1');
+    assert.equal(lastEmbeds.length, 1);
     ins.onJoin('g9'); ins.onJoin('g9'); ins.onLeave('g9');
     ins.onMessage('g9', 'ch1', 'u1'); ins.onMessage('g9', 'ch1', 'u1'); ins.onMessage('g9', 'ch2', 'u2');
     const s = ins.summary('g9', 7);
@@ -1374,9 +1665,32 @@ const cases = [
     assert.notEqual(dup[0].id, dup[1].id);
   }],
   ['ticket: a ticket channel deleted by hand does not block a new one', async () => {
-    await run('%open first', ID.mod);
-    const l = await run('%open second', ID.mod); // tick1 never added to openChannels: gone
-    replied(l, /Ticket opened/);
+    await run('%to first', ID.mod);
+    const l = await run('%to second', ID.mod); // tick1 never added to openChannels: gone
+    assert(l.some((x) => x.startsWith('create ')), l);
+  }],
+  ['ticket: %to <user> or %to as a reply opens a ticket with that member, which they can close', async () => {
+    writeFileSync(process.env.ONYX_TICKET_FILE, '{}');
+    try {
+      let l = await run(`%to ${ID.user} your appeal`, ID.mod);
+      assert(l[0].startsWith('create 🟢・user ') && l[0].includes(`"id":"${ID.user}","type":1`), l[0]); // named after and open to the member
+      assert(l.some((x) => x.startsWith(`send to tick1: 🎫 <@${ID.mod}> opened a ticket with <@${ID.user}>: your appeal\n`)), l);
+      assert.equal(l.at(-1), 'deleted', l); // the command message goes too
+      assert(!l.some((x) => x.startsWith('dm mod:')), l); // opened: no DM about it
+      assert.equal(JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)).tick1.owner, ID.user);
+      openChannels.add('tick1');
+      done(await run('%to', ID.mod, ID.user), /\*\*user\*\* already has an open ticket: <#tick1>/); // by reply: the same member
+      assert.deepEqual(await run('%tc', ID.user, null, 'tick1'), ['delete channel tick1']); // theirs to close
+      const search0 = guild.members.search;
+      guild.members.search = async ({ query }) => ({ members: [{ userId: ID.user, username: 'user', discriminator: '0001' }].filter((h) => h.username.includes(query.toLowerCase())), hasMore: false });
+      try { l = await run('%to user hi', ID.mod); } finally { guild.members.search = search0; } // by username
+      assert(l[0].startsWith('create 🟢・user ') && l[0].includes(`"id":"${ID.user}","type":1`), l[0]);
+      writeFileSync(process.env.ONYX_TICKET_FILE, '{}');
+      done(await run('%to', ID.mod, null, 'c-general', undefined, { referencedMessage: { author: { id: ID.bot, bot: true } } }), /^dm mod: ❌ Bots can't have tickets/);
+      done(await run('%to100000000000000999 hi', ID.mod), /^dm mod: ❌ That user is not in this server/);
+      l = await run('%to -s hi', ID.mod); // -s: still opens it, but not even a DM
+      assert(l[0].startsWith('create ') && !l.some((x) => /^(dm |reply:|send:)/.test(x)), l);
+    } finally { openChannels.delete('tick1'); writeFileSync(process.env.ONYX_TICKET_FILE, '{}'); }
   }],
   ['ticket panel: 🎫 on a panel opens a ticket and removes the reaction; for anyone, even with no role; other messages and emoji do nothing', async () => {
     const { onTicketReaction } = await import('./tickets.js');
@@ -1394,7 +1708,7 @@ const cases = [
       return log;
     };
     const l = await react(ID.user);
-    assert(l.some((x) => x.startsWith('create 🔴・user type0 in cat-t')), JSON.stringify(l));
+    assert(l.some((x) => x.startsWith('create 🟢・user type0 in cat-t')), JSON.stringify(l));
     assert(l.includes(`unreact panel1 🎫 ${ID.user}`), l);
     assert.equal(JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)).tick1.owner, ID.user);
     assert.deepEqual(await react(ID.user, 'other'), []);
@@ -1402,43 +1716,59 @@ const cases = [
     assert.deepEqual(await react(ID.bot), []);
     writeFileSync(process.env.ONYX_TICKET_FILE, '{}');
     const n = await react(ID.norole); // no role: still gets a ticket
-    assert(n.some((x) => x.startsWith('create 🔴・norole')), JSON.stringify(n));
-    // ...and can close it, but no other command (not even %close elsewhere).
-    assert.deepEqual(await run('%close', ID.norole, null, 'c-general'), []);
+    assert(n.some((x) => x.startsWith('create 🟢・norole')), JSON.stringify(n));
+    // ...and can close it, but no other command (not even %tc elsewhere).
+    assert.deepEqual(await run('%tc', ID.norole, null, 'c-general'), []);
     assert.deepEqual(await run('%help', ID.norole, null, 'tick1'), []);
     openChannels.add('tick1');
-    assert.deepEqual(await run('%close', ID.norole, null, 'tick1'), ['delete channel tick1']);
+    assert.deepEqual(await run('%tc', ID.norole, null, 'tick1'), ['delete channel tick1']);
     writeFileSync(process.env.ONYX_TICKET_FILE, '{}');
   }],
-  ['ticket: closes itself if nobody writes in its first 10 minutes, or for 3 days; pinned ones stay; older tickets use their newest message', async () => {
+  ['reaction roles: lines parse; reacting gives the role, unreacting takes it; other messages, emoji and the bot do nothing', async () => {
+    const { onReactionRole, parseReactionRoles } = await import('./reactroles.js');
+    const g = { id: 'rg', roles: new Map([['300000000000000201', { id: '300000000000000201', name: 'Gamer' }], ['300000000000000202', { id: '300000000000000202', name: 'Artist' }]]) };
+    const { pairs, errors } = parseReactionRoles(g, '🎮 Gamer\n<:onyx:400000000000000001>: artist\n1️⃣ - Gamer\nhi Gamer\n🎨 Nobody\n🎮 Artist');
+    assert.deepEqual(pairs.map((p) => [p.key, p.role.id]), [['🎮', '300000000000000201'], ['400000000000000001', '300000000000000202'], ['1️⃣', '300000000000000201']]);
+    assert.equal(errors.length, 3, errors);
+    assert(parseReactionRoles(g, '').errors.length);
+    const ids = [], rlog = [], m = { id: 'u1', user: {}, roles: { roleIds: ids, add: async (r) => (rlog.push(`add ${r}`), ids.push(r)), remove: async (r) => (rlog.push(`remove ${r}`), ids.splice(ids.indexOf(r), 1)) } };
+    const guilds = { rg: { reactionRoles: { panel: { '🎮': '300000000000000201', '400000000000000001': '300000000000000202' } } } };
+    const react = (add, emoji, messageId = 'panel', userId = 'u1') => onReactionRole({ user: { id: 'bot' } }, { reaction: { guild: g }, member: m, emoji, messageId, userId }, guilds, add);
+    await react(true, { name: '🎮' }); await react(true, { name: '🎮' }); // twice: added once
+    await react(true, { name: 'onyx', id: '400000000000000001' });
+    await react(true, { name: '🎨' }); await react(true, { name: '🎮' }, 'other'); await react(true, { name: '🎮' }, 'panel', 'bot');
+    await react(false, { name: '🎮' });
+    assert.deepEqual(rlog, ['add 300000000000000201', 'add 300000000000000202', 'remove 300000000000000201']);
+  }],
+  ['ticket: closes itself if nobody writes in its first 10 minutes, or for a day; pinned ones stay; older tickets use their newest message', async () => {
     const { closeIdleTickets } = await import('./tickets.js');
     const T = () => JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)), min = 60e3, day = 864e5, t0 = Date.parse('2026-11-25T12:00:00Z');
     const iso = (ms) => new Date(ms).toISOString(), idAt = (ms) => String((BigInt(ms) - 1420070400000n) << 22n);
-    const client = { channels: { fetch: async (id) => (id === 'gone' ? Promise.reject(new Error('Unknown channel')) : { lastMessageId: id === 'old' ? idAt(t0 - 2 * day) : null, delete: async () => log.push(`delete channel ${id}`) }) } };
+    const client = { guilds: new Map([[guild.id, guild]]), channels: { fetch: async (id) => (id === 'gone' ? Promise.reject(new Error('Unknown channel')) : { lastMessageId: id === 'old' ? idAt(t0 - day / 2) : null, delete: async () => log.push(`delete channel ${id}`) }) } };
     const sweep = async (now, guilds = {}) => { log = []; await closeIdleTickets(client, guilds, now); return log.sort(); };
     writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({
       quiet: { owner: ID.user, at: iso(t0), lastAt: iso(t0), spoken: false }, // new, nobody wrote
       talked: { owner: ID.user, at: iso(t0), lastAt: iso(t0 + 5 * min), spoken: true },
       pinned: { owner: ID.user, at: iso(t0), lastAt: iso(t0), spoken: false, pinned: true },
-      old: { owner: ID.user, at: iso(t0 - 9 * day) }, // from before: newest message 2 days ago
+      old: { owner: ID.user, at: iso(t0 - 9 * day) }, // from before: newest message 12 hours ago
       gone: { owner: ID.user, at: iso(t0 - 9 * day) },
     }));
     assert.deepEqual(await sweep(t0 + 9 * min), []);
-    assert.equal(T().old.lastAt, iso(t0 - 2 * day)); // worked out from its newest message, once
+    assert.equal(T().old.lastAt, iso(t0 - day / 2)); // worked out from its newest message, once
     assert.deepEqual(await sweep(t0 + 10 * min), ['delete channel quiet']);
     assert.deepEqual(Object.keys(T()).sort(), ['gone', 'old', 'pinned', 'talked']);
-    assert.deepEqual(await sweep(t0 + day - 1), []); // old: 3 days since its newest message at t0 + 1 day
-    assert.deepEqual(await sweep(t0 + day), ['delete channel old']);
-    assert.deepEqual(await sweep(t0 + 5 * min + 3 * day), ['delete channel talked']);
+    assert.deepEqual(await sweep(t0 + day / 2 - 1), []); // old: a day since its newest message at t0 + 12 hours
+    assert.deepEqual(await sweep(t0 + day / 2), ['delete channel old']);
+    assert.deepEqual(await sweep(t0 + 5 * min + day), ['delete channel talked']);
     assert.deepEqual(await sweep(t0 + 30 * day), []); // pinned stays; a deleted channel is just skipped
     assert.deepEqual(Object.keys(T()).sort(), ['gone', 'pinned']);
     // Settings: other lengths, off, pinned too.
     const g = (o) => ({ [guild.id]: o });
     writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({
-      a: { guild: guild.id, at: iso(t0), lastAt: iso(t0), spoken: false }, b: { guild: guild.id, at: iso(t0), lastAt: iso(t0), spoken: true, pinned: true } }));
+      a: { owner: ID.user, guild: guild.id, at: iso(t0), lastAt: iso(t0), spoken: false }, b: { guild: guild.id, at: iso(t0), lastAt: iso(t0), spoken: true, pinned: true } }));
     assert.deepEqual(await sweep(t0 + 10 * min, g({ ticketSilentClose: '1h' })), []);
     assert.deepEqual(await sweep(t0 + 9 * day, g({ ticketSilentClose: '', ticketIdleClose: 'off' })), []); // both off
-    assert.deepEqual(await sweep(t0 + 2 * day, g({ ticketSilentClose: 'off', ticketIdleClose: '1d', ticketPinnedClose: true })), ['delete channel a', 'delete channel b']);
+    assert.deepEqual(await sweep(t0 + 2 * day, g({ ticketSilentClose: 'off', ticketIdleClose: '1d', ticketPinnedClose: true })), ['delete channel a', 'delete channel b', 'dm user: 🎫 Your ticket in **Test Server** was closed automatically, as nobody wrote in it for a while.']); // the opener is DMed
     // A message keeps it alive and marks it spoken.
     writeFileSync(process.env.ONYX_TICKET_FILE, JSON.stringify({ tick1: { owner: ID.user, at: iso(Date.now()), lastAt: iso(Date.now()), spoken: false } }));
     await run('hello?', ID.user, null, 'tick1');
@@ -1466,13 +1796,13 @@ const cases = [
     assert.deepEqual(await react({}, ID.user, '✅', 'welcome1', 'tick1'), []); // not this ticket's emoji
     channelNames.tick1 = '⭐ticket-user';
     openChannels.add('tick1');
-    try { assert.deepEqual(await run('on it', ID.mod, null, 'tick1'), ['edit channel tick1 {"name":"⚫・ticket-user","reason":"Ticket answered"}']); } // its own prefix comes off
+    try { assert.deepEqual(await run('on it', ID.mod, null, 'tick1'), ['edit channel tick1 {"name":"🟢・ticket-user","reason":"Ticket answered"}']); } // its own prefix comes off
     finally { openChannels.delete('tick1'); }
     assert.deepEqual(await react({ ticketCloseEmoji: '❌' }, ID.user, '🔒', 'welcome1', 'tick1'), ['delete channel tick1']); // keeps the emoji it opened with
     writeFileSync(process.env.ONYX_TICKET_FILE, '{}');
     l = await react({ ticketNewPrefix: '', ticketCloseEmoji: '', ticketNotPlannedEmoji: '' }); // all off
     assert(l[0].startsWith('create user '), l[0]);
-    assert(!l.some((x) => x.startsWith('react')) && l.some((x) => x.endsWith('Use `%close` here to close it.')), JSON.stringify(l));
+    assert(!l.some((x) => x.startsWith('react')) && l.some((x) => x.endsWith("Use `%tcc` here if it's solved or `%tcn` if not to close it.")), JSON.stringify(l));
     const t = JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)).tick1;
     assert.equal(t.closeMsg, undefined);
     assert.equal(t.newPrefix, '');
@@ -1509,26 +1839,28 @@ const cases = [
     assert.deepEqual(await react(ID.user, '❌'), ['delete channel tick1']); // the opener
     assert.deepEqual(JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)), {});
     await open();
-    assert.deepEqual(await react(ID.mod, '❌'), ['delete channel tick1']); // staff
+    assert.deepEqual(await react(ID.mod, '❌'), ['delete channel tick1', 'dm user: 🎫 Your ticket in **Test Server** was closed as not planned.']); // staff: the opener is DMed
     assert((await open()).includes('react welcome1 ✅')); // ✅ closes as completed, ❌ as not planned (in the transcript)
-    assert.deepEqual(await react(ID.mod, '✅'), ['delete channel tick1']);
-    // 🚨 by staff: 🟡・ in the name until another staff member writes; anyone else's 🚨 just comes off.
+    assert.deepEqual(await react(ID.mod, '✅'), ['delete channel tick1', 'dm user: 🎫 Your ticket in **Test Server** was closed as completed.']);
+    // 🚨 by staff: ‼️・ in the name until another staff member writes; anyone else's 🚨 just comes off.
     await open();
-    const named = { name: '🔴・ticket-user', edit: async (o) => log.push(`rename ${o.name}`), delete: async () => log.push('delete channel tick1'),
+    const named = { name: '🟢・ticket-user', edit: async (o) => log.push(`rename ${o.name}`), delete: async () => log.push('delete channel tick1'),
       messages: { fetch: async () => new Map([['m1', { author: { id: ID.user } }], ['m2', { author: { id: ID.admin } }], ['m3', { author: { id: ID.bot, bot: true } }]]) } };
     const fetch0 = client.channels.fetch;
     client.channels.fetch = async () => named;
     try {
       assert.deepEqual(await react(ID.user, '🚨'), [`unreact welcome1 🚨 ${ID.user}`]);
+      guild.roles.set('r-admin', { id: 'r-admin', name: 'Admin', permissions: bits(P.ViewChannel) });
       const l = await react(ID.mod, '🚨');
-      assert.deepEqual(l.slice(0, 2), [`unreact welcome1 🚨 ${ID.mod}`, 'rename 🟡・ticket-user'], JSON.stringify(l));
-      assert.match(l[2], /🚨 <@.*> asked another staff member to take a look at this ticket/);
+      guild.roles.delete('r-admin');
+      assert.deepEqual(l.slice(0, 2), [`unreact welcome1 🚨 ${ID.mod}`, 'rename ‼️・ticket-user'], JSON.stringify(l));
+      assert.match(l[2], /🚨 <@.*> asked another staff member to take a look at this ticket\. <@&r-admin>.*"roles":\["r-admin"\]/); // the Admin role is pinged, and only it
       assert.deepEqual(JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)).tick1.urgent, { by: ID.mod, seen: [ID.mod, ID.user, ID.admin] });
-      // Only someone who hadn't written in it (not the opener, the marker or staff already in it) turns 🟡 back to ⚫.
+      // Only someone who hadn't written in it (not the opener, the marker or staff already in it) turns ‼️ back to the answered prefix.
       const { noteTicketReply } = await import('./tickets.js');
-      const say = async (id) => { log = []; named.name = '🟡・ticket-user'; await noteTicketReply({ channelId: 'tick1', author: { id }, client }); return log; };
+      const say = async (id) => { log = []; named.name = '‼️・ticket-user'; await noteTicketReply({ channelId: 'tick1', author: { id }, client }); return log; };
       for (const id of [ID.user, ID.mod, ID.admin]) assert.deepEqual(await say(id), [], id);
-      assert.deepEqual(await say(ID.owner), ['rename ⚫・ticket-user']);
+      assert.deepEqual(await say(ID.owner), ['rename 🟢・ticket-user']);
       assert.equal(JSON.parse(readFileSync(process.env.ONYX_TICKET_FILE)).tick1.urgent, undefined);
     } finally { client.channels.fetch = fetch0; }
     // A ticket opened before there were two: only its ❌ closes it.
@@ -1580,16 +1912,17 @@ const cases = [
   ['%ax <note> by reply: the alias plus a note, no user typed; admins cannot be timed out', async () => {
     const opts = { actionAliases: 'x! = ban Serious NSFW content;\nx = timeout 1w NSFW content; ban;\na = kick Unsolicited advertising; ban;' };
     const l = await run('%ax bowser fart gif', ID.mod2, ID.repeat, 'c1', opts);
-    assert(l.some((x) => /^timeout repeat 604800000ms \(mod2: NSFW content \(violation #\d\) — bowser fart gif\)$/.test(x)), l);
+    assert(l.some((x) => /^timeout repeat 604800000ms \(mod2: NSFW content \(\d\/2\) — bowser fart gif\)$/.test(x)), l);
     assert(l.includes('deleted replied'), l);
-    for (const c of [`%%y ${ID.repeat} gif`, `%% y ${ID.repeat} gif`]) { // %%y = %ay
-      const r = await run(c, ID.mod2, null, 'c1', { actionAliases: 'y = timeout 1h Spam' });
+    for (const [c, prefix] of [[`%%y ${ID.repeat} gif`], [`%% y ${ID.repeat} gif`], [`!!y ${ID.repeat} gif`, '!'], [`o!o! y ${ID.repeat} gif`, 'o!']]) { // %%y = %ay: the prefix twice
+      const r = await run(c, ID.mod2, null, 'c1', { actionAliases: 'y = timeout 1h Spam' }, { prefix });
       assert(r.includes('timeout repeat 3600000ms (mod2: Spam — gif)'), c + JSON.stringify(r));
     }
-    replied(await run('%ax bowser fart gif', ID.mod2, null, 'c1', opts), /No member is called \*\*bowser\*\*/); // no reply: bowser is taken as a name
+    assert(!(await run(`!%y ${ID.repeat} gif`, ID.mod2, null, 'c1', { actionAliases: 'y = timeout 1h Spam' }, { prefix: '!' })).some((x) => x.startsWith('timeout'))); // not % with another prefix
+    replied(await run('%ax bowser fart gif', ID.mod2, null, 'c1', opts), /No member or banned user is called \*\*bowser\*\*/); // no reply: bowser is taken as a name
     replied(await run('%ax', ID.mod2, null, 'c1', opts), /Usage: `%a <user> <alias> \[note\]`, or reply/);
-    for (const [c, re] of [['%wx bowser fart gif', /Warned \*\*repeat\*\* \(warning #\d+\): NSFW content \(violation #\d\) — bowser fart gif$/],
-      [`%kx ${ID.repeat} bowser fart gif`, /Kicked \*\*repeat\*\*: NSFW content \(violation #\d\) — bowser fart gif$/]]) {
+    for (const [c, re] of [['%wx bowser fart gif', /Warned \*\*repeat\*\* \(warning #\d+\): NSFW content \(\d\/2\) — bowser fart gif$/],
+      [`%kx ${ID.repeat} bowser fart gif`, /Kicked \*\*repeat\*\*: NSFW content \(\d\/2\) — bowser fart gif$/]]) {
       const r = await run(c, ID.mod2, c.startsWith('%wx') ? ID.repeat : null, 'c1', opts);
       assert(r.some((x) => re.test(x)), JSON.stringify(r)); // the command's action, the alias's reason, plus the note
     }
@@ -1597,11 +1930,13 @@ const cases = [
     members[ID.repeat].permissions.add(P.Administrator);
     try { replied(await run(`%t ${ID.repeat} 1m x`, ID.mod, null, 'c1'), /Administrators can't be timed out/); } finally { members[ID.repeat].permissions.delete(P.Administrator); }
   }],
-  ['repo scan: finds repo links; malicious times out 24h, dangerous deletes, staff, off and no key are skipped, one scan per repo', async () => {
+  ['repo scan: finds repo links; malicious times out 24h and deletes, dangerous only warns, staff, off and no key are skipped, one scan per repo', async () => {
     const rs = await import('./reposcan.js');
+    assert.deepEqual([[...rs.cache.keys()], [...rs.fileCache.keys()]], [['old/clean'], ['bb']]); // unnamed flags can't honour repoScanIgnore: rescanned
+    rs.cache.clear(), rs.fileCache.clear();
     assert.deepEqual(rs.repoLinks('see https://github.com/Evil/Stealer.git, and github.com/a-b/c_d.js! also https://github.com/topics/x https://github.com/orgs/y/z https://gist.github.com/u/1'), ['evil/stealer', 'a-b/c_d.js']);
     const f = (path, malicious) => ({ path, sha256: 'ab'.repeat(32), malicious, suspicious: 0 });
-    const reports = { 'evil/stealer': { level: 'malicious', files: [f('release v1: Loader.exe', 40), f('run.bat', 0)], skipped: 2 }, 'meh/sus': { level: 'dangerous', files: [f('tool.exe', 2)], skipped: 0 }, 'fine/ok': { level: 'clean', files: [], skipped: 0 } };
+    const reports = { 'evil/stealer': { level: 'malicious', files: [f('release v1: Loader.exe', 40), f('run.bat', 0)], skipped: 2 }, 'meh/sus': { level: 'dangerous', files: [{ ...f('tool.exe', 2), engines: { malicious: ['Kaspersky', 'Jiangmin'], suspicious: [] } }], skipped: 0 }, 'fine/ok': { level: 'clean', files: [], skipped: 0 } };
     const scanned = [];
     const run0 = rs.scanner.run;
     rs.scanner.run = async (repo, keys) => (scanned.push([repo, keys.virustotalKey]), reports[repo]);
@@ -1616,72 +1951,111 @@ const cases = [
       assert.deepEqual(await send('try https://github.com/fine/ok', ID.user), []);
       let l = await send('cool tool github.com/Evil/Stealer', ID.user);
       assert.equal(l[0], 'deleted');
-      assert(l.includes('timeout user 86400000ms (Repo scan: Malicious GitHub repo (github.com/evil/stealer: release v1: Loader.exe flagged by 40 VirusTotal engines))'), l);
+      assert(l.includes('timeout user 86400000ms (Malguard: Malicious GitHub repo (github.com/evil/stealer: release v1: Loader.exe flagged by 40 VirusTotal engines))'), l);
       assert(!l.some((x) => x.startsWith('ban')), l);
       const warn = l.find((x) => x.startsWith('send to c1: '));
       assert.match(JSON.parse(warn.slice(12)).content, /^# ❌ <@\d+>, the GitHub link you posted earlier had malware\.\n## Don't download or run anything from it\.\nThis is about the link to <https:\/\/github\.com\/evil\/stealer> you posted <t:\d+:R> \(<t:\d+:f>\)\. Links are checked for malware after they're posted, which can take a while, so this can happen when you're not online\. For the community's safety, you have been timed out for 24h and your message was removed\.$/);
       assert.deepEqual(JSON.parse(warn.slice(12)).allowedMentions, { users: [ID.user] });
-      assert.match(l.at(-1), /^send to 600000000000000001: 🧪 \*\*Repo scan:\*\* <@100000000000000003> posted <https:\/\/github.com\/evil\/stealer> in <#\S+> at <t:\d+:f>: \*\*malicious\*\*.*timed the author out for 24h\.\n⚠️ Only 2 of 4 executable\/script file\(s\) were checked \(the rest are over 100 MB or past the 10-file limit\), so this isn't the full picture\.\nFlagged:\n`release v1: Loader.exe`: 40 engines <https:\/\/www.virustotal.com\/gui\/file\/(ab){32}>$/);
+      assert.deepEqual(['geral-🇵🇹', '🇧🇷chat', 'general', '🇯🇵', undefined].map(rs.noticeLang), ['pt-PT', 'pt-BR', 'en', 'en', 'en']);
+      const ch = guild.channels.get('c1'), name0 = ch.name;
+      ch.name = '🇵🇹-geral';
+      try {
+        l = await send('github.com/Evil/Stealer', ID.user);
+        assert.match(JSON.parse(l.find((x) => x.startsWith('send to c1: ')).slice(12)).content, /^# ❌ <@\d+>, o link do GitHub que publicaste anteriormente continha malware\.\n## Não descarregues.*Para a segurança da comunidade, foste silenciado durante 24h e a tua mensagem foi removida\.$/s);
+      } finally { ch.name = name0; }
+      assert.match(l.at(-1), /^send to 600000000000000001: 🧪 \*\*Malguard \(repo\):\*\* <@100000000000000003> posted <https:\/\/github.com\/evil\/stealer> in <#\S+> at <t:\d+:f>: \*\*malicious\*\*.*timed the author out for 24h\.\n⚠️ Only 2 of 4 executable\/script file\(s\) were checked \(the rest are over 100 MB or past the 100-file limit\), so this isn't the full picture\.\nFlagged:\n`release v1: Loader.exe`: 40 engines <https:\/\/www.virustotal.com\/gui\/file\/(ab){32}>$/);
       const acts = JSON.parse(readFileSync(process.env.ONYX_ACTION_FILE))[`${guild.id}:${ID.user}`];
       assert.deepEqual([acts.at(-1).action, acts.at(-1).dur], ['t', '24h']); // on %l and the history
       l = await send('github.com/meh/sus', ID.repeat);
-      assert.equal(l[0], 'deleted');
-      assert(!l.some((x) => x.startsWith('timeout') || x.startsWith('ban')), l);
-      assert(l.some((x) => /^dm repeat: 🛡️ .*VirusTotal flags/.test(x)), l);
-      assert(l.some((x) => x.includes(`# ⚠️ <@${ID.repeat}>, a file in the GitHub link you posted earlier was flagged`) && x.endsWith(`For the community's safety, your message was removed.\",\"allowedMentions\":{\"users\":[\"${ID.repeat}\"]}}`)), l); // dangerous: no timeout
+      assert(!l.includes('deleted') && !l.some((x) => x.startsWith('timeout') || x.startsWith('ban') || x.startsWith('dm ')), l); // dangerous: never deleted, no punishment by default
+      assert(l.some((x) => x.includes(`# ⚠️ <@${ID.repeat}>, a file in the GitHub link you posted earlier was flagged`) && x.endsWith(`can happen when you're not online.\",\"allowedMentions\":{\"users\":[\"${ID.repeat}\"]}}`)), l); // still warned publicly
+      assert(l.some((x) => x.startsWith('send to 600000000000000001:') && x.includes('I left the message (dangerous, not malicious).')), l);
       assert.deepEqual(await send('github.com/evil/stealer', ID.mod), []); // staff: not checked
       const pinged = { ...opts, repoScanPing: '300000000000000077' };
       const sent = JSON.parse((await send('github.com/evil/stealer', ID.user, pinged)).at(-1).replace(/^send to 600000000000000001: /, ''));
-      assert.match(sent.content, /^<@&300000000000000077> 🧪 \*\*Repo scan:\*\* .*\*\*malicious\*\*/); // malicious: the role is mentioned
+      assert.match(sent.content, /^<@&300000000000000077> 🧪 \*\*Malguard \(repo\):\*\* .*\*\*malicious\*\*/); // malicious: the role is mentioned
       assert.deepEqual(sent.allowedMentions, { roles: ['300000000000000077'] }); // and only it
-      assert.match((await send('github.com/meh/sus', ID.repeat, pinged)).at(-1), /^send to 600000000000000001: 🧪 \*\*Repo scan:\*\* .*\*\*dangerous\*\*/); // dangerous: no mention
+      assert.match((await send('github.com/meh/sus', ID.repeat, pinged)).at(-1), /^send to 600000000000000001: 🧪 \*\*Malguard \(repo\):\*\* .*\*\*dangerous\*\*/); // dangerous: no mention
       assert.deepEqual(await send('github.com/evil/stealer', ID.user, { ...opts, repoScan: false }), []); // turned off
       assert.deepEqual(await send('github.com/other/repo', ID.user, { ...opts, virustotalKey: undefined }), []); // no key: nothing scanned
       // Punishment scripts: escalating per member and level; empty = none; checked on save.
       const esc = { ...opts, repoScanDangerous: 'warn Sketchy repo; kick' };
       l = await send('github.com/meh/sus', ID.inv, esc);
-      assert(l.includes('dm inv: ⚠️ You were warned in **Test Server**: Sketchy repo (violation #1) (github.com/meh/sus: tool.exe flagged by 2 VirusTotal engines)'), JSON.stringify(l));
-      assert(l.some((x) => x.includes('you have been warned and your message was removed.')), JSON.stringify(l));
+      assert(l.includes('dm inv: ⚠️ You were warned in **Test Server**: Sketchy repo (1/2) (github.com/meh/sus: tool.exe flagged by 2 VirusTotal engines)'), JSON.stringify(l));
+      assert(l.some((x) => x.includes("For the community's safety, you have been warned.")), JSON.stringify(l));
       l = await send('github.com/meh/sus', ID.inv, esc);
-      assert(l.some((x) => /^kick inv \(Repo scan: Sketchy repo \(violation #2\) \(github.com\/meh\/sus/.test(x)), JSON.stringify(l));
+      assert(l.some((x) => /^kick inv \(Malguard: Sketchy repo \(2\/2\) \(github.com\/meh\/sus/.test(x)), JSON.stringify(l));
       assert.match(l.at(-1), /kicked the author\./);
       l = await send('github.com/evil/stealer', ID.user, { ...opts, repoScanMalicious: '' });
       assert(!l.some((x) => x.startsWith('timeout')) && l.some((x) => x.includes("For the community's safety, your message was removed.")), JSON.stringify(l));
+      assert.deepEqual(await send('github.com/meh/sus', ID.repeat, { ...opts, repoScanIgnore: 'kaspersky,\n JIANGMIN' }), []); // only ignored engines flag it: clean here
+      assert.deepEqual(await send('github.com/meh/sus', ID.repeat, { ...opts, repoScanIgnore: 'Kaspersky' }), []); // one engine left: a false positive, clean
+      assert.equal(rs.judge({ files: [{ path: 'a.exe', malicious: 1, suspicious: 0, engines: { malicious: ['Kaspersky'], suspicious: [] } }, { path: 'b.exe', malicious: 1, suspicious: 1, engines: { malicious: ['Kaspersky'], suspicious: ['X'] } }] }, rs.parseIgnore('')).level, 'dangerous'); // two engines still count
+      { // attachments: executables and scripts are scanned (ClamAV/YARA first), other files aren't even downloaded
+        const [f0, l0, g0] = [rs.scanner.fetch, rs.scanner.local, rs.scanner.gap], got = [];
+        const vtSays = (n) => async (url) => (got.push(url), url.includes('virustotal') ? { ok: true, status: 200, json: async () => ({ data: { attributes: { last_analysis_stats: { malicious: n, suspicious: 0 } } } }) } : { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(url + n).buffer });
+        Object.assign(rs.scanner, { fetch: vtSays(0), gap: 0 });
+        rs.scanner.local = async (buf) => (/bad|worse/.test(buf.toString()) ? [{ engine: 'ClamAV', what: 'Win.Trojan.X' }] : []);
+        const att = async (names, from = ID.user) => {
+          log = [];
+          await rs.checkRepos({ id: 'm9', content: '', attachments: new Map(names.map((n, i) => [`a${i}`, { filename: n, size: 9, url: `https://cdn/${n}` }])), author: { id: from, bot: false }, guild, member: members[from], channelId: 'c1',
+            client: { user: { id: ID.bot }, channels: { send: async (id, t) => ({ id: `w${log.push(`send to ${id}: ${quiet(t)}`)}` }) } }, delete: async () => log.push('deleted') }, opts);
+          return log;
+        };
+        try {
+          assert.deepEqual(await att(['shot.png', 'notes.txt']), []);
+          assert.deepEqual(got, []); // not executables or scripts: not downloaded
+          assert.deepEqual(await att(['shot.png', 'bad.exe']), []); // ClamAV flags it, VirusTotal clears it: a false alarm, no alert
+          assert.equal(got[0], 'https://cdn/bad.exe');
+          const q = rs.quota('vtkey'), used = q.dayUsed; q.dayUsed = 1e9;
+          const l = await att(['bad1.exe']).finally(() => { q.dayUsed = used; }); // VirusTotal quota used up: no verdict, staff alerted, message kept
+          assert(!l.includes('deleted') && l.length === 1, JSON.stringify(l));
+          assert(l[0].startsWith('send to 600000000000000001: 🧪 **Malguard (attachment):**') && l[0].includes('VirusTotal has no verdict yet') && l[0].includes('`bad1.exe`: ClamAV: Win.Trojan.X') && /\(https:\/\/web\.fluxer\.app\/channels\/\d+\/\w+\/\w+\)/.test(l[0]), JSON.stringify(l)); // with a link to the message
+          rs.scanner.fetch = vtSays(9);
+          const v = await att(['worse.exe']); // VirusTotal flags it: deleted
+          assert.equal(v[0], 'deleted');
+          assert(v.some((x) => x.includes('the file `worse.exe` you posted')) && v.some((x) => x.includes('**Malguard (attachment):**') && x.includes('`worse.exe`: 9 engines') && /\/channels\/\d+\/c1\/w\d+\)/.test(x)), JSON.stringify(v)); // deleted: links the public warning instead
+          assert.deepEqual(await att(['bad.exe'], ID.mod), []); // staff: not checked
+          got.length = 0;
+          assert.deepEqual(await att(['fine.exe']), []); // clean locally: VirusTotal never asked
+          assert.deepEqual(got, ['https://cdn/fine.exe']);
+        } finally { Object.assign(rs.scanner, { fetch: f0, local: l0, gap: g0 }); }
+      }
       assert.equal(rs.badPunishScript(''), null);
       assert.equal(rs.badPunishScript('ban Malware; expires 30d'), null);
       assert(rs.badPunishScript('nuke them'));
       assert.deepEqual(scanned, [['fine/ok', 'vtkey'], ['evil/stealer', 'vtkey'], ['meh/sus', 'vtkey']]); // evil/stealer once: cached
       const saved = JSON.parse(readFileSync(process.env.ONYX_REPOSCAN_FILE));
-      assert.deepEqual(Object.keys(saved).sort(), ['_files', '_quota', '_whitelist', 'evil/stealer', 'fine/ok', 'meh/sus']); // kept across restarts
+      assert.deepEqual(Object.keys(saved).sort(), ['_blacklist', '_files', '_quota', '_whitelist', 'evil/stealer', 'fine/ok', 'meh/sus']); // kept across restarts
     } finally { rs.scanner.run = run0; }
   }],
-  ['%gh check: shows a repo\'s stats and VirusTotal hits; mods only, needs the key', async () => {
+  ['%mal: shows a repo\'s stats and VirusTotal hits; mods only, needs the key', async () => {
     const rs = await import('./reposcan.js');
     const run0 = rs.scanner.run;
     rs.scanner.run = async () => ({ level: 'dangerous', skipped: 1, stats: { stars: 7, forks: 2, created: '2024-01-01T00:00:00Z', pushed: '2025-06-01T00:00:00Z', release: 'v2', desc: 'a lab' },
       files: [{ path: 'x.exe', sha256: 'cd'.repeat(32), malicious: 3, suspicious: 1 }, { path: 'ok.py', sha256: 'ef'.repeat(32), malicious: 0, suspicious: 0 }] });
     try {
       const edits = { send: async (t) => (log.push(`send: ${t}`), { edit: async (o) => log.push(`edit: ${o.content}`) }) };
-      const l = await run('%gh check https://github.com/Some/Lab', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+      const l = await run('%mal https://github.com/Some/Lab', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
       assert.equal(l.length, 2, l); // one message: "Scanning…", then edited
       assert.match(l[0], /^send: 🔎 Scanning/);
-      assert.match(l[1], /^edit: 🧪 \*\*<https:\/\/github.com\/some\/lab>\*\*: \*\*dangerous\*\*\n⭐ 7 · 🍴 2 · created <t:1704067200:D> .*latest release `v2`\n> a lab\n⚠️ Only 2 of 3 executable\/script file\(s\) were checked \(the rest are over 100 MB or past the 10-file limit\), so this isn't the full picture\.\nHits:\n`x.exe`: 3 malicious, 1 suspicious <https:\/\/www.virustotal.com\/gui\/file\/(cd){32}>$/, l.join('\n'));
-      assert.deepEqual(await run('%gh some/lab', ID.user, null, 'c1', { virustotalKey: 'vk' }), ['deleted']); // not a mod
-      replied(await run('%gh some/lab2', ID.mod, null, 'c1', {}), /No VirusTotal API key/);
-      replied(await run('%gh check', ID.mod, null, 'c1', { virustotalKey: 'vk' }), /Usage: `%gh check/);
-      const say = async (r, repo) => { rs.scanner.run = async () => r; return (await run(`%gh check ${repo} -f`, ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits))[1]; };
+      assert.match(l[1], /^edit: 🧪 \*\*<https:\/\/github.com\/some\/lab>\*\*: \*\*dangerous\*\*\n⭐ 7 · 🍴 2 · created <t:1704067200:D> .*latest release `v2`\n> a lab\n⚠️ Only 2 of 3 executable\/script file\(s\) were checked \(the rest are over 100 MB or past the 100-file limit\), so this isn't the full picture\.\nHits:\n`x.exe`: 3 malicious, 1 suspicious <https:\/\/www.virustotal.com\/gui\/file\/(cd){32}>$/, l.join('\n'));
+      assert.deepEqual(await run('%mal some/lab', ID.user, null, 'c1', { virustotalKey: 'vk' }), ['deleted']); // not a mod
+      replied(await run('%mal some/lab2', ID.mod, null, 'c1', {}), /No VirusTotal API key/);
+      replied(await run('%mal', ID.mod, null, 'c1', { virustotalKey: 'vk' }), /Usage: `%mal/);
+      const say = async (r, repo) => { rs.scanner.run = async () => r; return (await run(`%mal ${repo} -f`, ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits))[1]; };
       assert.match(await say({ level: 'clean', skipped: 4, partial: true, files: [] }, 'q/a'), /\*\*not checked\*\*\n❌ The scan failed: none of the 4 executable\/script file\(s\) could be checked \(the VirusTotal quota ran out\)\. Try again later with `-f`\.$/);
-      assert.match(await say({ level: 'clean', skipped: 0, failed: 2, files: [] }, 'q/b'), /❌ The scan failed: none of the 2 .*\(2 couldn't be downloaded from GitHub\)/);
+      assert.match(await say({ level: 'clean', skipped: 0, failed: 2, files: [] }, 'q/b'), /❌ The scan failed: none of the 2 .*\(2 couldn't be downloaded or unpacked\)/);
       assert.match(await say({ level: 'clean', skipped: 0, files: [{ path: 'a.exe', sha256: 'ab'.repeat(32), malicious: 0, suspicious: 0 }] }, 'q/c'), /\*\*clean\*\*\nVirusTotal checked all 1 executable\/script file\(s\)\.\nNo engine flags any of them\.$/);
       assert.match(await say({ level: 'clean', skipped: 0, files: [] }, 'q/d'), /\*\*clean\*\*\nNo executable or script files to check\.$/);
       let n = 0;
       rs.scanner.run = async () => (n++, { level: 'clean', skipped: 0, files: [] });
-      await run('%gh fresh/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
-      await run('%gh fresh/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits); // cached
+      await run('%mal fresh/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+      await run('%mal fresh/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits); // cached
       assert.equal(n, 1);
-      const f = await run('%gh fresh/repo --force', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+      const f = await run('%mal fresh/repo --force', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
       assert.equal(n, 2); assert.match(f[1], /fresh\/repo>\*\*: \*\*clean/, f.join('\n'));
-      await run('%gh -f fresh/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+      await run('%mal -f fresh/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
       assert.equal(n, 3);
       // After a day: checked on GitHub, and only scanned again if its latest push or release changed (or after 7 days).
       const v0 = rs.scanner.version;
@@ -1689,42 +2063,164 @@ const cases = [
       rs.scanner.version = async () => (checks++, ver);
       rs.scanner.run = async () => (n++, { level: 'clean', skipped: 0, files: [], stats: { pushed: 'p1', release: 'v1' } });
       try {
-        await run('%gh -f same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits); n = 0;
+        await run('%mal -f same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits); n = 0;
         const age = (ms) => { const h = rs.cache.get('same/repo'); h.at -= ms; h.checked -= ms; };
         age(25 * 3600e3);
-        await run('%gh same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+        await run('%mal same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
         assert.deepEqual([n, checks], [0, 1]); // unchanged: kept
-        await run('%gh same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+        await run('%mal same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
         assert.deepEqual([n, checks], [0, 1]); // just checked: not again for a day
         age(25 * 3600e3); ver = { pushed: 'p2', release: 'v1' };
-        await run('%gh same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+        await run('%mal same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
         assert.deepEqual([n, checks], [1, 2]); // pushed to: scanned again
         age(8 * 24 * 3600e3);
-        await run('%gh same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+        await run('%mal same/repo', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
         assert.deepEqual([n, checks], [2, 2]); // over a week old: scanned again without asking
       } finally { rs.scanner.version = v0; }
     } finally { rs.scanner.run = run0; }
   }],
-  ['%gh whitelist: toggles a repo; the repo scan skips it here only; %gh check says so', async () => {
+  ['%mal whitelist: toggles a repo; the repo scan skips it here only; %mal says so', async () => {
     const rs = await import('./reposcan.js');
     const run0 = rs.scanner.run, scanned = [];
     rs.scanner.run = async (repo) => (scanned.push(repo), { level: 'malicious', files: [{ path: 'a.exe', sha256: 'ab'.repeat(32), malicious: 40, suspicious: 0 }], skipped: 0 });
     try {
-      assert.deepEqual(await run('%gh whitelist x/y', ID.user), ['deleted']); // not a mod
-      replied(await run('%gh whitelist', ID.mod), /No whitelisted repos/);
-      replied(await run('%gh whitelist https://github.com/Wl/Repo', ID.mod), /Whitelisted <https:\/\/github.com\/wl\/repo>/);
-      replied(await run('%gh whitelist', ID.mod), /wl\/repo/);
+      assert.deepEqual(await run('%mal whitelist x/y', ID.user), ['deleted']); // not a mod
+      replied(await run('%mal whitelist', ID.mod), /Nothing whitelisted/);
+      replied(await run('%mal whitelist https://github.com/Wl/Repo', ID.mod), /Whitelisted <https:\/\/github.com\/wl\/repo>/);
+      replied(await run('%mal whitelist', ID.mod), /wl\/repo/);
       assert.deepEqual(rs.whitelist[guild.id], ['wl/repo']);
       const msg = (g) => ({ content: 'get github.com/wl/repo', author: { id: ID.user, bot: false }, guild: g, member: members[ID.user], channelId: 'c1',
         client: { user: { id: ID.bot }, channels: { send: async () => {} } }, delete: async () => scanned.push('deleted') });
       await rs.checkRepos(msg(guild), { repoScan: true, virustotalKey: 'vk' });
       assert.deepEqual(scanned, []); // whitelisted here
       const edits = { send: async (t) => (log.push(`send: ${t}`), { edit: async (o) => log.push(`edit: ${o.content}`) }) };
-      assert.match((await run('%gh check wl/repo -f', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits))[1], /Whitelisted here/);
-      replied(await run('%ghw wl/repo', ID.mod), /Removed/);
+      assert.match((await run('%mal wl/repo -f', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits))[1], /Whitelisted here/);
+      replied(await run('%malw wl/repo', ID.mod), /Removed/);
+      assert.equal(rs.whitelist[guild.id], undefined);
+      // a file hash: counts as clean in %mal and the repo scan, here only
+      replied(await run(`%mal whitelist ${'AB'.repeat(32)}`, ID.mod), /Whitelisted file `(ab){32}`/);
+      const out = (await run('%mal other/repo -f', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits))[1];
+      assert.match(out, /\*\*clean\*\*/); assert.match(out, /1 whitelisted file/);
+      assert.equal(rs.judge({ files: [{ path: 'a.exe', sha256: 'ab'.repeat(32), malicious: 40, suspicious: 0, local: ['ClamAV: x'] }] }, rs.parseIgnore(''), 'other-guild').level, 'malicious');
+      replied(await run(`%malw ${'ab'.repeat(32)}`, ID.mod), /Removed file/);
       assert.equal(rs.whitelist[guild.id], undefined);
       assert(JSON.parse(readFileSync(process.env.ONYX_REPOSCAN_FILE))._whitelist); // saved
     } finally { rs.scanner.run = run0; }
+  }],
+  ['%mal blacklist: deletes messages with a listed repo or file, without a timeout, even with the scan off; staff exempt', async () => {
+    const rs = await import('./reposcan.js'), { createHash } = await import('node:crypto');
+    const { run: run0, fetch: f0, local: l0 } = rs.scanner, scanned = [], sha = 'ab'.repeat(32), bad = createHash('sha256').update('bad').digest('hex');
+    Object.assign(rs.scanner, { run: async (repo) => (scanned.push(repo), { level: 'malicious', files: [{ path: 'a.exe', sha256: sha, malicious: 40, suspicious: 0 }], skipped: 0 }),
+      fetch: async (u) => ({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(u.includes('bad') ? 'bad' : 'fine').buffer }), local: async () => [] });
+    const opts = { repoScan: true, virustotalKey: 'vk', repoScanAlert: 'alerts' };
+    const send = async (content, { from = ID.user, files = [], o = opts } = {}) => {
+      log = [];
+      await rs.checkRepos({ content, attachments: new Map(files.map((n) => [n, { filename: n, size: 9, url: `https://cdn/${n}` }])), author: { id: from, bot: false }, guild, member: members[from], channelId: 'c1',
+        client: { user: { id: ID.bot }, channels: { send: async (id, t) => log.push(`send to ${id}: ${t.content ?? t}`) } }, delete: async () => log.push('deleted') }, o);
+      return log;
+    };
+    const blocked = (l, what) => { assert.equal(l.length, 3, l.join('\n')); assert.equal(l[0], 'deleted'); assert.match(l[1], /^dm user: .*blacklist/); assert(l[2].startsWith('send to alerts: 🧪 **Malguard (blacklist):**') && l[2].includes(what), l[2]); };
+    try {
+      assert.deepEqual(await run('%mal blacklist x/y', ID.user), ['deleted']); // not a mod
+      replied(await run('%mal blacklist', ID.mod), /Nothing blacklisted/);
+      await run('%mal whitelist bl/repo', ID.mod);
+      replied(await run('%mal blacklist https://github.com/Bl/Repo', ID.mod), /Blacklisted <https:\/\/github.com\/bl\/repo>/);
+      assert.deepEqual([rs.blacklist[guild.id], rs.whitelist[guild.id]], [['bl/repo'], undefined]); // never on both
+      blocked(await send('github.com/bl/repo'), 'bl/repo');
+      blocked(await send('github.com/a/1 github.com/a/2 github.com/a/3 github.com/bl/repo'), 'bl/repo'); // past the scan's 3 links
+      blocked(await send('github.com/bl/repo', { o: { repoScanAlert: 'alerts' } }), 'bl/repo'); // Malguard off
+      assert.deepEqual(await send('github.com/bl/repo', { from: ID.mod }), []);
+      assert.deepEqual(scanned, []); // never scanned
+      replied(await run('%malb bl/repo', ID.mod), /Removed/);
+      await run(`%mal blacklist ${sha}`, ID.mod);
+      await run(`%mal blacklist ${bad}`, ID.mod);
+      blocked(await send('github.com/has/file'), 'a.exe'); // malicious too, still no timeout
+      blocked(await send('', { files: ['ok.exe', 'bad.exe'] }), 'bad.exe');
+      assert.deepEqual(await send('', { files: ['ok.exe'] }), []);
+      assert.deepEqual(await send('github.com/has/file', { o: { repoScanAlert: 'alerts' } }), []); // off: repos aren't scanned
+      assert.deepEqual(JSON.parse(readFileSync(process.env.ONYX_REPOSCAN_FILE))._blacklist[guild.id], [sha, bad]); // saved
+      assert.deepEqual(await run('%gh whitelist', ID.mod), []); // replaced
+    } finally { Object.assign(rs.scanner, { run: run0, fetch: f0, local: l0 }); delete rs.blacklist[guild.id]; rs.cache.delete('has/file'); }
+  }],
+  ['%mal: Radicle, Git and ZIP targets; a ZIP is unpacked in memory and its executables/scripts scanned; private hosts refused', async () => {
+    const rs = await import('./reposcan.js');
+    const { deflateRawSync } = await import('node:zlib');
+    assert.deepEqual(rs.malTarget('rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5'), { kind: 'git', url: 'https://seed.radicle.dev/z3gqcJUoA1n9HaHKufZs5FCSGazv5.git', label: 'rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5', key: 'rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5', link: 'https://app.radicle.xyz/nodes/seed.radicle.dev/rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5' });
+    assert.equal(rs.malTarget('https://app.radicle.xyz/nodes/iris.radicle.network/rad:z4V1sjrXqjvFdnCUbxPFqd5p4DtH5/tree').url, 'https://iris.radicle.network/z4V1sjrXqjvFdnCUbxPFqd5p4DtH5.git');
+    assert.deepEqual(rs.malTarget('https://github.com/Some/Lab'), { kind: 'github', repo: 'some/lab' });
+    assert.deepEqual(rs.malTarget('https://codeberg.org/A/B.git'), { kind: 'git', host: 'Codeberg', url: 'https://codeberg.org/a/b.git', label: 'codeberg.org/a/b', key: 'codeberg.org/a/b', link: 'https://codeberg.org/a/b', releases: 'https://codeberg.org/api/v1/repos/a/b/releases/latest' });
+    assert.deepEqual(rs.gitLinks('see codeberg.org/x/y, https://codeberg.org/x/y/src/branch/main and codeberg.org/explore/repos').map((t) => t.key), ['codeberg.org/x/y']);
+    assert.deepEqual(rs.gitLinks('git.gtahub.st/A/b and https://Git.Example.com/c/d.git codeberg.org/x/y', ' https://git.example.com/, git.gtahub.st\nbad').map((t) => [t.host, t.url]), [['git.example.com', 'https://git.example.com/c/d.git'], ['git.gtahub.st', 'https://git.gtahub.st/a/b.git']]);
+    assert.deepEqual(rs.gitLinks('codeberg.org/x/y', ''), []); // emptied list: none
+    assert.equal(rs.malTarget('https://git.gtahub.st/a/b').releases, 'https://git.gtahub.st/api/v1/repos/a/b/releases/latest');
+    assert.deepEqual(rs.malTarget('https://gitlab.com/a/b'), { kind: 'git', url: 'https://gitlab.com/a/b', label: '<https://gitlab.com/a/b>' });
+    assert.equal(rs.malTarget('https://github.com/o/r/archive/main.zip').kind, 'zip');
+    assert.equal(rs.malTarget('http://x.org/a.git'), null); // https only
+    assert.equal(rs.malTarget('hello'), null);
+    // A ZIP: a.exe stored, s/run.bat deflated, README skipped.
+    const zip = (entries) => {
+      const loc = [], cen = [];
+      let off = 0;
+      for (const [name, data, method] of entries) {
+        const body = method ? deflateRawSync(data) : data, n = Buffer.from(name), h = Buffer.alloc(30), c = Buffer.alloc(46);
+        h.writeUInt32LE(0x04034b50); h.writeUInt16LE(method, 8); h.writeUInt32LE(body.length, 18); h.writeUInt32LE(data.length, 22); h.writeUInt16LE(n.length, 26);
+        c.writeUInt32LE(0x02014b50); c.writeUInt16LE(method, 10); c.writeUInt32LE(body.length, 20); c.writeUInt32LE(data.length, 24); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(off, 42);
+        loc.push(h, n, body); cen.push(c, n); off += 30 + n.length + body.length;
+      }
+      const cd = Buffer.concat(cen), e = Buffer.alloc(22);
+      e.writeUInt32LE(0x06054b50); e.writeUInt16LE(entries.length, 8); e.writeUInt16LE(entries.length, 10); e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(off, 16);
+      return Buffer.concat([...loc, cd, e]);
+    };
+    const z = zip([['README.md', Buffer.from('hi'), 0], ['s/run.bat', Buffer.from('echo bad'), 8], ['a.exe', Buffer.from('MZ fine'), 0]]);
+    const zf = rs.zipFiles(z);
+    assert.deepEqual(zf.map((f) => f.path), ['a.exe', 's/run.bat']);
+    assert.equal((await zf[1].read()).toString(), 'echo bad');
+    assert.throws(() => rs.zipFiles(Buffer.from('nope')), /not a ZIP/);
+    const [f0, l0, k0, g0] = [rs.scanner.fetch, rs.scanner.local, rs.scanner.lookup, rs.scanner.gap], got = [];
+    Object.assign(rs.scanner, { gap: 0, lookup: async () => ({ address: '93.184.216.34' }),
+      fetch: async (url) => (got.push(url), url.includes('virustotal') ? { ok: true, status: 200, json: async () => ({ data: { attributes: { last_analysis_stats: { malicious: 9, suspicious: 0 } } } }) } : { ok: true, status: 200, arrayBuffer: async () => z.buffer.slice(z.byteOffset, z.byteOffset + z.length) }),
+      local: async (buf) => (/bad/.test(buf.toString()) ? [{ engine: 'ClamAV', what: 'Bat.X' }] : []) });
+    const edits = { send: async (t) => (log.push(`send: ${t}`), { edit: async (o) => log.push(`edit: ${o.content}`) }) };
+    try {
+      const l = await run('%mal', ID.mod, null, 'c1', { virustotalKey: 'vk' }, { ...edits, attachments: new Map([['a', { filename: 'tool.zip', size: z.length, url: 'https://cdn.example/tool.zip' }]]) });
+      assert.match(l[1], /^edit: 🧪 \*\*`tool.zip`\*\*: \*\*malicious\*\*\nClamAV and YARA checked all 2 .*\nHits:\n`s\/run.bat`: 9 malicious, 0 suspicious; ClamAV: Bat.X/, l.join('\n'));
+      assert.equal(got[0], 'https://cdn.example/tool.zip');
+      assert.match((await run('%mal https://dl.example/x.zip', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits))[1], /^edit: 🧪 \*\*<https:\/\/dl.example\/x.zip>\*\*: \*\*malicious/);
+      rs.scanner.lookup = async () => ({ address: '192.168.1.20' });
+      assert.match((await run('%mal https://lan.example/a/b', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits))[1], /Couldn't scan <https:\/\/lan.example\/a\/b>: that address is on a private network/);
+      // Radicle links are scanned automatically like GitHub ones (clone faked here), and reused for a day.
+      rs.scanner.lookup = async () => ({ address: '93.184.216.34' });
+      const { mkdtemp: mk, writeFile: wf } = await import('node:fs/promises'), { tmpdir: td } = await import('node:os');
+      const clones = [], c0 = rs.scanner.clone;
+      rs.scanner.clone = async (url) => { clones.push(url); const d = await mk(join(td(), 'onyx-test-')); await wf(join(d, 'evil.bat'), 'bad'); return d; };
+      try {
+        assert.deepEqual(rs.radLinks('get https://app.radicle.xyz/nodes/iris.radicle.network/rad:z4V1sjrXqjvFdnCUbxPFqd5p4DtH5/tree and rad:z4V1sjrXqjvFdnCUbxPFqd5p4DtH5').map((t) => t.url), ['https://iris.radicle.network/z4V1sjrXqjvFdnCUbxPFqd5p4DtH5.git']);
+        const sent = [];
+        const post = () => rs.checkRepos({ id: 'm7', content: 'free mod rad:z9gqcJUoA1n9HaHKufZs5FCSGazv5', author: { id: ID.user, bot: false }, guild, member: members[ID.user], channelId: 'c1',
+          client: { user: { id: ID.bot }, channels: { send: async (id, t) => sent.push(`${id}: ${typeof t === 'string' ? t : t.content}`) } }, delete: async () => sent.push('deleted') }, { repoScan: true, repoScanAlert: 'alerts', virustotalKey: 'vk', repoScanMalicious: '' });
+        await post();
+        assert.deepEqual(clones, ['https://seed.radicle.dev/z9gqcJUoA1n9HaHKufZs5FCSGazv5.git']);
+        assert.equal(sent[0], 'deleted');
+        assert(sent.some((x) => x.startsWith('c1: # ❌') && x.includes('the Radicle link you posted earlier had malware') && x.includes('<https://app.radicle.xyz/nodes/seed.radicle.dev/rad:z9gqcJUoA1n9HaHKufZs5FCSGazv5>')), sent.join('\n'));
+        assert(sent.some((x) => x.startsWith('alerts: 🧪 **Malguard (repo):**') && x.includes('**malicious**') && x.includes('`evil.bat`')), sent.join('\n'));
+        await post();
+        assert.equal(clones.length, 1); // cached
+        await run('%mal rad:z9gqcJUoA1n9HaHKufZs5FCSGazv5 -f', ID.mod, null, 'c1', { virustotalKey: 'vk' }, edits);
+        assert.equal(clones.length, 2); // -f scans again
+        // Codeberg links too: cloned, with the latest release asked for (Forgejo's API).
+        sent.length = 0;
+        await rs.checkRepos({ id: 'm8', content: 'free mod https://codeberg.org/Bad/Mod', author: { id: ID.user, bot: false }, guild, member: members[ID.user], channelId: 'c1',
+          client: { user: { id: ID.bot }, channels: { send: async (id, t) => sent.push(`${id}: ${typeof t === 'string' ? t : t.content}`) } }, delete: async () => sent.push('deleted') }, { repoScan: true, virustotalKey: 'vk', repoScanMalicious: '' });
+        assert.equal(clones.at(-1), 'https://codeberg.org/bad/mod.git');
+        assert(got.includes('https://codeberg.org/api/v1/repos/bad/mod/releases/latest'));
+        assert(sent.some((x) => x.includes('the Codeberg link you posted earlier had malware') && x.includes('<https://codeberg.org/bad/mod>')), sent.join('\n'));
+        // Members with the VIP role: their links aren't scanned.
+        sent.length = 0; const nClones = clones.length;
+        await rs.checkRepos({ id: 'm9', content: 'free mod https://codeberg.org/Bad/Other', author: { id: ID.user, bot: false }, guild: { ...guild, roles: new Map([['300000000000000301', { id: '300000000000000301', name: 'VIP' }]]) },
+          member: { ...members[ID.user], roles: { roleIds: ['300000000000000301'] } }, channelId: 'c1', client: { user: { id: ID.bot }, channels: { send: async (id, t) => sent.push(`${id}: ${t}`) } }, delete: async () => sent.push('deleted') }, { repoScan: true, virustotalKey: 'vk', repoScanMalicious: '' });
+        assert.deepEqual([clones.length, sent], [nClones, []]);
+      } finally { rs.scanner.clone = c0; }
+    } finally { Object.assign(rs.scanner, { fetch: f0, local: l0, lookup: k0, gap: g0 }); }
   }],
   ['repo scan: GitHub files and latest release go to VirusTotal; executables first, known files looked up, new ones uploaded', async () => {
     const rs = await import('./reposcan.js');
@@ -1743,15 +2239,40 @@ const cases = [
       if (url.endsWith(`/files/${sha('echo hi')}`)) return json({ data: { attributes: { last_analysis_stats: { malicious: 0, suspicious: 0 } } } });
       if (url.includes('/files/')) return json({ error: { code: 'NotFoundError' } }, 404);
       if (url === 'https://www.virustotal.com/api/v3/files' && init.method === 'POST') return json({ data: { id: 'an1' } });
-      if (url.endsWith('/analyses/an1')) return json({ data: { attributes: { status: calls.filter((c) => c.includes('an1')).length > 1 ? 'completed' : 'queued', stats: { malicious: 2, suspicious: 0 } } } });
+      if (url.endsWith('/analyses/an1')) return json({ data: { attributes: { status: calls.filter((c) => c.includes('an1')).length > 1 ? 'completed' : 'queued', stats: { malicious: 4, suspicious: 1 }, results: { Microsoft: { category: 'malicious', engine_name: 'Microsoft', result: 'Trojan:Win32/Wacatac.B!ml' }, CrowdStrike: { category: 'malicious', engine_name: 'CrowdStrike', result: 'win/malicious_confidence_90% (W)' }, SentinelOne: { category: 'suspicious', engine_name: 'SentinelOne', result: 'Static AI - Suspicious PE' }, Kaspersky: { category: 'malicious', engine_name: 'Kaspersky' }, Jiangmin: { category: 'malicious', engine_name: 'Jiangmin' }, Avast: { category: 'undetected', engine_name: 'Avast' } } } } });
       throw new Error(`unexpected ${url}`);
     };
-    const [f0, g0] = [rs.scanner.fetch, rs.scanner.gap];
-    Object.assign(rs.scanner, { fetch: fake, gap: 0, poll: 0 });
+    const [f0, g0, l0] = [rs.scanner.fetch, rs.scanner.gap, rs.scanner.local];
+    Object.assign(rs.scanner, { fetch: fake, gap: 0, poll: 0, local: async () => null }); // no local scanners: everything goes to VirusTotal
     try {
+      assert.equal(rs.clamVerdict('stream: Win.Test.EICAR_HDB-1 FOUND'), 'Win.Test.EICAR_HDB-1');
+      assert.equal(rs.clamVerdict('stream: OK'), null);
+      assert.throws(() => rs.clamVerdict('INSTREAM size limit exceeded. ERROR'));
+      assert.deepEqual(rs.yaraRules('MAL_Stealer /dev/shm/x\nSUSP_Packer /dev/shm/x\nMAL_Stealer /dev/shm/x\n', '/dev/shm/x'), ['MAL_Stealer', 'SUSP_Packer']);
+      assert.deepEqual(rs.yaraRules('rule pe_x\n{\n   condition:\n}\nINFO_PE_Port_Slash_Combo /dev/shm/x\nTTP_lang_rust /dev/shm/x\nMAL_A /dev/shm/x\n', '/dev/shm/x'), ['MAL_A']); // a rule's own printing, descriptive rules
+      rs.scanner.local = async (buf) => (buf.toString() === 'MZ evil' ? [{ engine: 'ClamAV', what: 'Win.Trojan.X' }, { engine: 'YARA', what: 'MAL_A, MAL_B' }] : []);
+      const loc = await rs.scanner.run('o/r', { virustotalKey: 'vk' });
+      assert(calls.filter((c) => c.includes('virustotal')).every((c) => c.includes(sha('MZ evil'))), calls); // only the locally flagged file goes to VirusTotal
+      assert.deepEqual(loc.files.filter((f) => f.localOnly).map((f) => f.path).sort(), ['app x.js', 'src/run.bat']);
+      assert.match(rs.coverage({ ...loc, skipped: 0 }), /^ClamAV and YARA checked all 3/);
+      const ex = loc.files.find((f) => f.path === 'release v1: Loader.exe');
+      assert.deepEqual([ex.malicious, ex.local], [30, ['ClamAV: Win.Trojan.X', 'YARA: MAL_A, MAL_B']]); // VirusTotal still asked: only its engines count
+      assert.equal(rs.judge(loc, rs.parseIgnore('clamav')).files.find((f) => f.path === 'release v1: Loader.exe').local.length, 1); // ignored scanners hidden
+      assert(!rs.judge(loc, rs.parseIgnore('clamav, yara')).files.some((f) => f.local));
+      rs.quota('vk').dayUsed = rs.VT_DAY;
+      const noq = await rs.scanner.run('o/r', { virustotalKey: 'vk' });
+      assert.deepEqual([noq.level, noq.files.length, noq.files[0].local?.length, noq.partial], ['clean', 3, 2, true]); // quota used up: a local hit is shown, but isn't a verdict; the clean ones never needed VirusTotal
+      rs.quota('vk').dayUsed = 0; rs.scanner.local = async () => null; rs.fileCache.clear(); calls.length = 0;
       const r = await rs.scanner.run('o/r', { githubToken: 'tok', virustotalKey: 'vk' });
       assert.equal(r.level, 'malicious');
       assert.deepEqual(r.files.map((f) => [f.path, f.malicious]), [['release v1: Loader.exe', 30], ['app x.js', 2], ['src/run.bat', 0]]);
+      assert.deepEqual(r.files[1].engines, { malicious: ['Kaspersky', 'Jiangmin'], suspicious: [] }); // which engines flag it, for repoScanIgnore; ML detections (Microsoft !ml, CrowdStrike, SentinelOne) left out
+      assert.equal(rs.judge({ files: [{ path: 'm.exe', malicious: 3, suspicious: 0, engines: { malicious: ['Cylance', 'Kaspersky', 'Jiangmin'], suspicious: [] } }] }, rs.parseIgnore('')).files[0].malicious, 2); // cached: ML-only engines dropped
+      assert.equal(rs.judge({ files: [{ path: 'x2.exe', malicious: 3, suspicious: 0, engines: { malicious: ['TrendMicro-HouseCall', 'TrendMicro', 'APEX'], suspicious: [] } }] }, rs.parseIgnore('')).level, 'clean'); // one vote per vendor, APEX is ML: a single engine left
+      assert.equal(rs.judge({ files: [{ path: 'i.ps1', malicious: 7, suspicious: 0, engines: { malicious: ['VIPRE', 'BitDefender', 'MicroWorld-eScan', 'CTX', 'Emsisoft', 'GData', 'Arcabit'], suspicious: [] } }] }, rs.parseIgnore('')).level, 'clean'); // all BitDefender's engine
+      assert(['Malicious', 'BehavesLike.Win64.Injector.vc', 'Trojan.Malware.8328611.susgen', 'Real Protect-LS!F7', 'Virus.Win32.Save.a', 'RiskWare.Crack', 'HackTool:Win32/AutoKMS', 'Generic ML PUA (PUA)', 'ti!A0F6C72EEBA7', 'Application.Generic.37679042'].every((v) => rs.ML_RESULT.test(v))); // nameless guesses
+      assert(!['Trojan:Win32/Wacatac.B', 'Win.Trojan.Agent-1', 'CMD:Heur.BZC.PZQ.Boxter.1208'].some((v) => rs.ML_RESULT.test(v))); // real signatures
+      assert.equal(rs.judge(r, rs.parseIgnore('kaspersky, jiangmin')).files.find((f) => f.path === 'app x.js').malicious, 0);
       assert.equal(r.skipped, 1); // big.exe: over 100 MB
       assert.equal(r.files[0].sha256, sha('MZ evil'));
       const order = calls.filter((c) => c.startsWith('GET https://dl') || c.includes('raw.githubusercontent'));
@@ -1780,7 +2301,7 @@ const cases = [
       Q.dayUsed = 0;
       Object.assign(rs.scanner, { fetch: async (u) => (u.includes('api.github.com') && !u.includes('trees') && !u.includes('releases') ? json({ default_branch: 'main' }) : json({ tree: [{ type: 'blob', path: 'README.md', size: 1 }] })) });
       assert.deepEqual(await rs.scanner.run('o/clean', { virustotalKey: 'vk' }), { level: 'clean', files: [], skipped: 0, stats: { stars: undefined, forks: undefined, created: undefined, pushed: undefined, release: null, desc: '' } }); // nothing to check
-    } finally { Object.assign(rs.scanner, { fetch: f0, gap: g0, poll: 60e3 }); }
+    } finally { Object.assign(rs.scanner, { fetch: f0, gap: g0, poll: 60e3, local: l0 }); }
   }],
   ['catch-up: repo links in messages missed while offline are scanned too', async () => {
     const { catchUp } = await import('./bot.js');
@@ -1794,7 +2315,7 @@ const cases = [
       log = [];
       assert.equal(await catchUp({ guilds: new Map([[guild.id, g]]) }, { [guild.id]: { repoScan: true, virustotalKey: 'vk' } }, '900000000000000010'), 1);
       assert(log.includes('deleted 900000000000000011'), log);
-      assert(log.some((x) => x.startsWith('timeout repeat 86400000ms (Repo scan: Malicious GitHub repo (github.com/offline/badrepo')), log);
+      assert(log.some((x) => x.startsWith('timeout repeat 86400000ms (Malguard: Malicious GitHub repo (github.com/offline/badrepo')), log);
     } finally { rs.scanner.run = run0; }
   }],
   ['anti-nuke: too many bans/kicks or deletions strips moderation roles and alerts; Onyx commands count for the mod; owner exempt', async () => {
@@ -1814,9 +2335,11 @@ const cases = [
     for (let i = 0; i < 9; i++) await wd.noteAction(g, 'owner', 'remove', client, {});
     for (let i = 0; i < 9; i++) await wd.noteAction(g, 'bot', 'remove', client, {});
     assert.deepEqual(log, []); // at the limit; owner and Onyx never counted
+    for (let i = 0; i < 9; i++) await wd.noteAction(g, '300000000000000001', 'remove', client, { nukeWhitelist: '300000000000000009\n300000000000000001' });
+    assert.deepEqual(log, []); // on the community's own whitelist: never stripped
     await wd.noteAction(g, 'bad', 'remove', client, { nukeAlert: 'c-alert' });
     assert.deepEqual(log[0], 'roles bad r-vip,r-top', JSON.stringify(log)); // moderation roles below Onyx's removed; VIP kept; Host is above Onyx
-    assert.match(log[1], /^send c-alert: 🚨 \*\*Anti-nuke:\*\* <@bad> banned or kicked 6 members in 10 minutes\. I removed their roles: \*\*Admin\*\*, \*\*Mods\*\*\. .*Roles above mine I can't touch: \*\*Host\*\*\. Check the audit log\. <@owner>$/);
+    assert.match(log[1], /^send c-alert: 🚨 \*\*Anti-nuke:\*\* <@bad> banned or kicked 6 members in 10 minutes\. I removed their roles: <@&r-adm>, <@&r-mod>\. If this was legitimate, reply %u to this message to give them back\. Roles above mine I can't touch: \*\*Host\*\*\. Check the audit log\. <@owner>$/);
     assert.deepEqual(sent.at(-1).allowedMentions, { users: ['owner'] });
     log = []; await wd.noteAction(g, 'bad', 'remove', client, { nukeAlert: 'c-alert' });
     assert.deepEqual(log, []); // one alert per burst
@@ -1830,6 +2353,11 @@ const cases = [
     await wd.noteAction(g, 'dele', 'channel', client, {});
     assert.deepEqual(log[0], 'roles dele ');
     assert.match(log[1], /^dm owner: 🚨 .*<@dele> deleted 3 channels/); // no alert channel: DM the owner
+    log = []; mk('lim', ['r-mod']); // a community's own limit (Settings › Moderation) replaces the default
+    for (let i = 0; i < 3; i++) await wd.noteAction(g, 'lim', 'channel', client, { nukeChannel: '3' });
+    assert.deepEqual(log, []);
+    await wd.noteAction(g, 'lim', 'channel', client, { nukeChannel: '3' });
+    assert.deepEqual(log[0], 'roles lim ');
     log = []; await wd.noteAction(g, 'ok', 'prune', client, {});
     assert.match(log[0], /^roles ok $/); // any prune trips it
     assert.equal(wd.AUDIT_KINDS[22], 'remove');

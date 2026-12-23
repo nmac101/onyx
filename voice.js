@@ -3,6 +3,7 @@
 // else) or when it's empty.
 import { readJson, writeJson } from './store.js';
 import { Routes } from '@fluxerjs/core';
+import { userTag } from './notify.js';
 
 // Temp channels, kept across restarts so leftovers still get cleaned up: { channelId: { owner, guild, hub, private } }.
 export const VOICE_FILE = process.env.ONYX_VOICE_FILE ?? new URL('./voice.json', import.meta.url);
@@ -92,7 +93,7 @@ export async function onVoiceState(client, s, hubs) {
     // then DM them a URL to join it themselves (a <#id> mention shows as #unknown-channel in DMs),
     // and drop it if still empty after PENDING_MS.
     await member.move(ch.id, s.connection_id).catch(async (e) => {
-      console.error(`jtc move ${member.user.username}: ${e.message}; sent a link instead`);
+      console.error(`jtc move ${userTag(member.user)}: ${e.message}; sent a link instead`);
       const url = `${client.instance?.endpoints?.webapp ?? 'https://web.fluxer.app'}/channels/${s.guild_id}/${ch.id}`;
       await member.user.createDM().then((dm) => dm.send(`🔊 Your voice channel is ready, join it here: ${url}`)).catch(() => {});
       setTimeout(() => temp.has(ch.id) && !occupied(ch.id) && remove(client, ch.id), PENDING_MS).unref(); // unref: don't hold the process open

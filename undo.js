@@ -1,12 +1,14 @@
 // %u: undo the invoking mod's last action in this server (again for the one before, and so on).
 // %u <user>: undo the newest action on that user, whoever did it; with none, lift their current timeout or ban.
+// %u <user> <number…>: undo those warnings, as numbered by %l.
 // Kicks and purges can't be undone: %u says so and drops them from the history.
 import { PermissionFlags } from '@fluxerjs/core';
 import { readJson, writeJson } from './store.js';
-import { COMMANDS, NOTE_FILE, WARN_FILE, unlogAction } from './bot.js';
+import { COMMANDS, NOTE_FILE, WARN_FILE, topRole, unlogAction } from './bot.js';
 import { isPaused, pauseCommand } from './pause.js';
 import { undoSlowmode } from './slowmode.js';
 import { removeViolation } from './violations.js';
+import { userTag } from './notify.js';
 
 // Saved to a file so %u works after a restart: { "guild:mod": [{ action, target, tag, at, auto, channel, paused }] }, up to MAX per mod.
 export const UNDO_FILE = process.env.ONYX_UNDO_FILE ?? new URL('./undo.json', import.meta.url);
@@ -38,14 +40,38 @@ export async function undoCommand(message, mod, opts, targetId) {
       if (!k.startsWith(`${guild.id}:`)) continue;
       list.forEach((r, j) => { if (r.target === targetId && UNDOABLE.includes(r.action) && (i < 0 || r.n > h[key][i].n)) [key, i] = [k, j]; });
     }
-    if (i < 0) return liftPunishment(guild, mod, targetId, `${message.author.username}: undo`);
+    if (i < 0) return liftPunishment(guild, mod, targetId, `${userTag(message.author)}: undo`);
   } else if (i < 0) return { error: '❌ Nothing to undo.' };
   const rec = h[key][i], by = key.slice(guild.id.length + 1);
   if (!mod.permissions.has(PermissionFlags[COMMANDS[rec.action].perm])) return { error: "❌ You don't have the permission to undo that." };
   h[key].splice(i, 1);
   if (!h[key].length) delete h[key];
   save(h);
-  return undoRecord(guild, rec, by, `${message.author.username}: undo`, opts);
+  return undoRecord(guild, rec, by, `${userTag(message.author)}: undo`, opts);
+}
+
+/** %u <user> <number…>: undo those warnings (as numbered by %l), whoever gave them. `nums`: what was typed, e.g. ['2', '#4']. Returns { text } or { error }. */
+export async function undoWarnings(message, mod, opts, targetId, nums) {
+  const guild = message.guild, target = await guild.members.resolve(targetId).catch(() => null);
+  // Same limits as %dw: not your own warnings, nor those of someone at or above you.
+  if (targetId === mod.id) return { error: "❌ You can't moderate yourself." };
+  if (target && topRole(target) >= topRole(mod)) return { error: '❌ That user is equal to or above you.' };
+  const tag = target ? userTag(target.user) : targetId, warns = readJson(WARN_FILE)[`${guild.id}:${targetId}`] ?? [];
+  if (!warns.length) return { error: `❌ **${tag}** has no warnings in this server.` };
+  const picked = [...new Set(nums.map((n) => Number(n.replace(/^#/, ''))))];
+  if (!picked.every((n) => Number.isInteger(n) && n >= 1 && n <= warns.length)) return { error: `❌ Nothing undone: **${tag}**'s warnings are numbered 1 to ${warns.length} (see the log command).` };
+  const h = load(), recs = picked.map((n) => {
+    const w = warns[n - 1], key = `${guild.id}:${w.by}`;
+    const i = h[key]?.findIndex((r) => r.action === 'w' && r.target === targetId && r.at === w.at) ?? -1;
+    if (i < 0) return { action: 'w', target: targetId, tag, at: w.at, by: w.by }; // by AutoMod, or too old to be in the history
+    const [rec] = h[key].splice(i, 1);
+    if (!h[key].length) delete h[key];
+    return { ...rec, by: w.by };
+  });
+  save(h);
+  const out = [];
+  for (const [i, rec] of recs.entries()) out.push((await undoRecord(guild, rec, rec.by, `${userTag(message.author)}: undo`, opts)).text.replace('the warning', `warning #${picked[i]}`));
+  return { text: out.join('\n').slice(0, 2000) };
 }
 
 /**
@@ -60,7 +86,7 @@ export async function undoMessage(guild, msgId, author, opts) {
   h[key] = h[key].filter((r) => r.msg !== msgId);
   if (!h[key].length) delete h[key];
   save(h);
-  for (const r of recs.reverse()) await undoRecord(guild, r, author.id, `${author.username}: edited the command`, opts).catch((e) => console.error(e));
+  for (const r of recs.reverse()) await undoRecord(guild, r, author.id, `${userTag(author)}: edited the command`, opts).catch((e) => console.error(e));
   return true;
 }
 
@@ -106,6 +132,7 @@ async function undoRecord(guild, rec, by, why, opts) {
     case 'rr': {
       const m = await guild.members.resolve(rec.target);
       for (const id of rec.roles ?? [rec.role]) await (rec.action === 'ra' ? m.roles.remove(id) : m.roles.add(id)); // `role`: one, from before several
+      if (rec.at) unlogAction(guild.id, rec.target, rec.at);
       return { text: `↩️ ${rec.action === 'ra' ? 'Took' : 'Gave'} **${rec.roleName}** ${rec.action === 'ra' ? 'from' : 'back to'} ${who}.` };
     }
     case 'rn':
@@ -137,7 +164,7 @@ async function liftPunishment(guild, mod, id, why) {
     if (!(member.communicationDisabledUntil > new Date())) return nothing;
     if (!mod.permissions.has(PermissionFlags.ModerateMembers)) return { error: "❌ You don't have the permission to undo that." };
     await member.timeout(null, why);
-    return { text: `↩️ Lifted the timeout on **${member.user.username}**.` };
+    return { text: `↩️ Lifted the timeout on **${userTag(member.user)}**.` };
   }
   if (!mod.permissions.has(PermissionFlags.BanMembers)) return nothing; // can't even look at the bans
   if (!(await guild.fetchBans()).some((b) => b.user.id === id)) return nothing;

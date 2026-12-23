@@ -72,10 +72,11 @@ You can point at someone in **3 ways**: `@user`, their **ID number**, or by **re
 | `%r @user` | Shows that person's **roles**. `%r trusted` shows info on a role, `%r` alone lists every role. 🎭 |
 | `%ra @user trusted` / `%rr @user trusted` | **Gives** / **takes** a role (also `%r a`, `%r r`, `%role add`, `%role remove`). |
 | `%u @user` | Takes back the **newest** note, warning, timeout, ban, unban or role change on that person, whichever mod did it. Nothing to take back? It just lifts their timeout or ban. |
+| `%u @user 2 4` | Takes back **those** warnings (the numbers `%l` shows), and any automatic timeout or ban they caused. |
 | `%n @user note` | A **secret note** about someone. Only mods can see it. The person is never told. 🤫 |
 | `%l @user` | Shows someone's **history**: warnings and notes. 📜 |
 | `%help` | Shows every command. ❓ |
-| 🎫 / `%close` (or `%c`) | Click 🎫 on a ticket panel to open a **support ticket** (anyone can, even with no role; send a panel from the website: Settings › Tickets). `%close` inside it closes it; add a reason (`%c noted, thank you`) and the person who opened it gets it by DM. Staff with Manage Channels can also type `%open`. |
+| 🎫 / `%tcc` / `%tcn` | Click 🎫 on a ticket panel to open a **support ticket** (anyone can, even with no role; send a panel from the website: Settings › Tickets). Inside it, `%tcc` closes it as solved and `%tcn` as not planned (also `%ticket close completed` / `%ticket close notplanned`); the person who opened it is told by DM, with the reason if you add one (`%tcc fixed, thank you`), and also when it closes by itself. The opener can also just type `%tc` (`%ticket close`). Staff with Moderate Members can open one with `%to` (or `%ticket open`). |
 
 > 🔗 Do several at once: `%w @user spam && %t @user 1h spam` (`&&` = only if the first worked, `||` = only if it failed, `;` or `&` = always).
 >

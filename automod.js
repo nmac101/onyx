@@ -8,10 +8,16 @@ import { logAction, nickFrom, parseActionAliases, parseDuration, PURGE_MS, resol
 import { addViolation } from './violations.js';
 import { purge } from './purge.js';
 import { namesOf } from './notify.js';
+import { ticketOwner } from './tickets.js';
+import { parseHosts } from './reposcan.js';
+
+/** `{git}` in a rule's regex: GitHub or one of Malguard's Git instances (the repoScanHosts setting), e.g. (?!{git}/[\w-]+/[\w.-]+) lets repo links through. */
+export const expandRegex = (r, opts = {}) => r.replaceAll('{git}', `(?:${['github.com', ...parseHosts(opts.repoScanHosts)].map((h) => h.replaceAll('.', '\\.')).join('|')})`);
 
 // Per community: { guildId: [{ id, name, enabled, type: 'keyword'|'mention_spam'|'member_name'|'attachment', keywords, regex, allow, mentionLimit,
-//    blockTypes, allowTypes, fakeImages, block, blockMessage, alertChannel, timeout, warn, kick, ban, alias, exemptRoles, exemptChannels }] }
-// An attachment rule matches a file whose extension is in blockTypes, or not in allowTypes when that's set (so a file with
+//    blockTypes, allowTypes, fakeImages, skipPastes, block, blockMessage, alertChannel, timeout, warn, kick, ban, alias, exemptRoles, exemptChannels, newerThan }] }
+// `newerThan` (a duration, or ''): the rule only applies to accounts created less than that long ago.
+// An attachment rule matches a file whose extension (or whole name, for an entry with a dot) is in blockTypes, or not in allowTypes when that's set (so a file with
 // no extension fails it), or, with fakeImages, an image file whose first bytes aren't any image format (a renamed file).
 export const AUTOMOD_FILE = process.env.ONYX_AUTOMOD_FILE ?? new URL('./automod.json', import.meta.url);
 const loadAll = () => readJson(AUTOMOD_FILE);
@@ -43,20 +49,21 @@ export function parseRule(f, id) {
   const rule = {
     id, name: String(f.name ?? '').trim().slice(0, 100) || 'Unnamed rule', enabled: f.enabled === 'on', type,
     keywords, regex, allow, mentionLimit: Number(f.mentionLimit) || 0,
-    blockTypes: exts(f.blockTypes), allowTypes: exts(f.allowTypes), fakeImages: f.fakeImages === 'on',
+    blockTypes: exts(f.blockTypes), allowTypes: exts(f.allowTypes), fakeImages: f.fakeImages === 'on', skipPastes: f.skipPastes === 'on',
     block: f.block === 'on' && type !== 'member_name', blockMessage: String(f.blockMessage ?? '').trim().slice(0, 150),
     alertChannel: ids(f.alertChannel)[0] ?? '', timeout: String(f.timeout ?? '').trim().toLowerCase(),
     warn: f.warn === 'on', kick: f.kick === 'on', ban: f.ban === 'on', alias: String(f.alias ?? '').trim(),
-    exemptRoles: ids(f.exemptRoles), exemptChannels: ids(f.exemptChannels),
+    exemptRoles: ids(f.exemptRoles), exemptChannels: ids(f.exemptChannels), newerThan: String(f.newerThan ?? '').trim().toLowerCase(),
   };
+  if (rule.newerThan && !parseDuration(rule.newerThan)) return { error: 'Account age must be a duration, e.g. 1d, 7d or 4w.' };
   if (type === 'attachment') {
     if (!rule.blockTypes.length && !rule.allowTypes.length && !rule.fakeImages) return { error: 'This rule needs file types to block, file types to allow, or the renamed image check.' };
-    if ([...rule.blockTypes, ...rule.allowTypes].some((x) => !/^[a-z0-9_-]{1,20}$/.test(x)) || rule.blockTypes.length + rule.allowTypes.length > 500) return { error: 'File types are extensions such as exe or .png (letters and digits, up to 20 each, 500 in all).' };
+    if (rule.blockTypes.some((x) => !/^[\w-][\w.-]{0,99}$/.test(x)) || rule.allowTypes.some((x) => !/^[a-z0-9_-]{1,20}$/.test(x)) || rule.blockTypes.length + rule.allowTypes.length > 500) return { error: 'File types are extensions such as exe or .png (letters and digits, up to 20 each, 500 in all); file names to block, such as message.txt, can be up to 100.' };
   } else if (type !== 'mention_spam') {
     if (!keywords.length && !regex.length) return { error: 'This rule needs at least one word or pattern to look for.' };
     if (keywords.length > 1000 || keywords.some((k) => k.length > 60 || k === '*' || k === '**')) return { error: 'Up to 1000 keywords, each 1-60 characters.' };
     if (regex.length > 10 || regex.some((r) => r.length > 260)) return { error: 'Up to 10 regex patterns, each up to 260 characters.' };
-    for (const r of regex) try { new RegExp(r, 'iu'); } catch (e) { return { error: `Bad regex ${r}: ${e.message}` }; }
+    for (const r of regex) try { new RegExp(expandRegex(r), 'iu'); } catch (e) { return { error: `Bad regex ${r}: ${e.message}` }; }
     if (allow.length > 100 || allow.some((k) => k.length > 60)) return { error: 'Up to 100 allow-list entries, each up to 60 characters.' };
   } else if (!(rule.mentionLimit >= 1 && rule.mentionLimit <= 50)) return { error: 'Mention limit must be 1-50.' };
   const ms = rule.timeout && parseDuration(rule.timeout);
@@ -111,6 +118,10 @@ export const foldText = (s) => Array.from(s.normalize('NFKD').replace(/[\p{M}\p{
   return block ? String.fromCharCode(97 + cp - block) : LOOKALIKES.get(ch) ?? ch;
 }).join('').toLowerCase();
 
+// Links with gaps in "://" ("https  ://x", "https : / / x", "https:// x") or a mangled scheme ("ttps://x", "hxxp://x",
+// "htps://x") turned back into http(s)://, so link rules still see them.
+const joinLinks = (s) => s.replace(/\b(?:h?(?:tt?|xx)p)(s?)[\s*_~|]*[:：][\s*_~|]*[/／][\s*_~|]*[/／]\s*(?=\S)/giu, 'http$1://');
+
 /** What `rule` matched in `content` (text for the alert), or null. Also tries the text with character bypasses undone. */
 export function matchRule(rule, content) {
   if (rule.type === 'mention_spam') {
@@ -119,6 +130,19 @@ export function matchRule(rule, content) {
   }
   const hit = matchText(rule, content);
   if (hit) return hit;
+  const joined = rule.type === 'member_name' ? content : joinLinks(content);
+  if (joined !== content) {
+    const m = matchRule(rule, joined);
+    if (m) return m.endsWith(' (disguised)') ? m : `${m} (disguised)`;
+  }
+  // Markdown markers put inside a word or link ("htt**ps://", "fit__girl"): also matched without them; keywords and the
+  // allow list lose them too, except *, their wildcard. Not names: they have no markdown, and "crystal_ink" isn't "stalin".
+  const unmark = (s) => s.replace(/[_~|]+/g, '');
+  const plain = joinLinks(content.replace(/[*_~|]+/g, ''));
+  if (rule.type !== 'member_name' && plain !== content) {
+    const m = matchText({ ...rule, keywords: rule.keywords.map(unmark), allow: rule.allow.map(unmark) }, plain);
+    if (m) return `${m} (disguised)`;
+  }
   const folded = foldText(content), lower = content.toLowerCase();
   // Keywords and the allow list folded too ("göring" -> "goring"); regexes as written.
   const fr = { ...rule, keywords: rule.keywords.map(foldText), allow: rule.allow.map(foldText) };
@@ -189,6 +213,7 @@ export async function matchFiles(rule, files, read = head) {
   for (const a of files) {
     const name = a.filename ?? 'file', ext = extOf(name);
     if (rule.blockTypes?.includes(ext)) return `${name} (blocked file type)`;
+    if (rule.blockTypes?.includes(name.toLowerCase())) return `${name} (blocked file name)`;
     if (rule.allowTypes?.length && !rule.allowTypes.includes(ext)) return `${name} (${ext ? 'file type not allowed' : 'no file extension'})`;
     if (rule.fakeImages && IMAGE_EXTS.has(ext) && (a.url || a.proxyUrl)) {
       const b = await read(a.url || a.proxyUrl);
@@ -276,12 +301,15 @@ export async function checkName(member, client, opts = {}) {
   return enforce({ guild: member.guild, member, client, content: member.nick || memberNames(member), opts });
 }
 
+const accountCreated = (id) => Number((BigInt(id) >> 22n) + 1420070400000n); // Fluxer snowflake epoch
+
 /** Message rules when `message` is given (returns whether it was blocked), otherwise member name rules on `content` (the names; returns how many rules matched). */
 async function enforce({ guild, member, client, message, content, opts }) {
   const rules = loadRules(guild.id).filter((r) => r.enabled && (r.type === 'member_name') === !message);
   const files = [...(message?.attachments?.values?.() ?? [])];
   if (!rules.length || (!content && !files.length)) return false;
   if (!member || guild.ownerId === member.id) return false;
+  if (message && opts.automodIgnoreTickets !== false && ticketOwner(message.channelId)) return false; // on unless turned off
   // Like Discord: Manage Server / Administrator are always exempt.
   if (member.permissions.has(PermissionFlags.ManageGuild) || member.permissions.has(PermissionFlags.Administrator)) return false;
   if (message && opts.ownLinks !== false) content = await stripOwnLinks(content, guild); // on unless turned off
@@ -294,11 +322,13 @@ async function enforce({ guild, member, client, message, content, opts }) {
   let gone = false; // kicked or banned (also by an automatic action after a warning): nothing more to do to them
   for (const rule of rules) {
     if (where.some((id) => rule.exemptChannels.includes(id)) || rule.exemptRoles.some((r) => roles.includes(r))) continue;
-    const hit = rule.type === 'attachment' ? await matchFiles(rule, files) : content && matchRule(rule, content);
+    if (rule.newerThan && Date.now() - accountCreated(member.id) >= parseDuration(rule.newerThan)) continue;
+    if (message?.paste && (rule.skipPastes || rule.type === 'mention_spam')) continue; // a paste's text (pastes.js): mentions in it ping nobody
+    const hit = rule.type === 'attachment' ? await matchFiles(rule, files) : content && matchRule({ ...rule, regex: rule.regex?.map((r) => expandRegex(r, opts)) ?? [] }, content);
     if (!hit) continue;
     hits++;
     const done = [];
-    if (!message && nick === undefined) {
+    if (!message && nick === undefined && !rule.ban && !rule.kick) { // Kick or Ban ticked on a name rule: that instead of a rename
       const n = randomName(), key = `${guild.id}:${member.id}`;
       renamed.set(key, n); // before the edit: its member update event can arrive before the reply
       nick = await member.edit({ nick: n }).then(() => n, () => (renamed.delete(key), false));
@@ -330,13 +360,13 @@ async function enforce({ guild, member, client, message, content, opts }) {
       }
       if (nick && (action === 'k' || action === 'b')) return; // renamed instead; a failed rename falls back to the kick/ban
       if (action === 'w') {
-        const { count, auto } = await warnMember({ guild, target: member, targetId: member.id, reason, by: client.user?.id, dm, autoActions: opts.autoActions });
+        const { count, auto } = await warnMember({ guild, target: member, targetId: member.id, reason, by: client.user?.id, dm, autoActions: opts.autoActions, via: `AutoMod: ${rule.name}` });
         gone = auto.applied === 'kick' || auto.applied === 'ban';
         return done.push(`${label}warned (warning #${count})${auto.text ? `; ${auto.text.trim()}` : ''}`);
       }
       if (action === 't') {
         const ok = await member.timeout(parseDuration(dur), `AutoMod: ${rule.name}`).then(() => true, () => false);
-        if (ok) logAction(guild.id, member.id, { action: 't', dur, reason: reason ?? why, by: client.user?.id });
+        if (ok) logAction(guild.id, member.id, { action: 't', dur, reason: reason ?? why, by: client.user?.id, via: `AutoMod: ${rule.name}` });
         if (ok && label) await dm(`🔇 You were timed out in **${guild.name}** for ${dur}: ${reason}`);
         return done.push(ok ? `${label}timed out for ${dur}` : `${label}couldn't time out (check my role position)`);
       }
@@ -344,7 +374,7 @@ async function enforce({ guild, member, client, message, content, opts }) {
       await dm(`${ban ? '🔨 You were banned from' : '👢 You were kicked from'} **${guild.name}** by AutoMod: ${reason}`); // DM first, before we lose a shared server
       gone = await (ban ? guild.ban(member.id, { reason: `AutoMod: ${rule.name}`, deleteMessageSeconds: PURGE_MS / 1000 })
         : member.kick(`AutoMod: ${rule.name}`).then(() => message && purge(guild, member.id, PURGE_MS))).then(() => true, () => false); // a name rule: the name is the problem, and the purge costs ~40 API calls
-      if (gone) logAction(guild.id, member.id, { action, reason, by: client.user?.id, names }); // names: for ban evasion checks
+      if (gone) logAction(guild.id, member.id, { action, reason, by: client.user?.id, names, via: `AutoMod: ${rule.name}` }); // names: for ban evasion checks
       done.push(gone ? `${label}${ban ? 'banned' : 'kicked'}` : `${label}couldn't ${ban ? 'ban' : 'kick'} (check my permissions/role position)`);
     };
     if (rule.timeout) await act({ action: 't', dur: rule.timeout });
@@ -361,8 +391,8 @@ async function enforce({ guild, member, client, message, content, opts }) {
     }
     if (rule.ban || rule.kick) await act({ action: rule.ban ? 'b' : 'k', reason: why }); // ban wins over kick
     if (rule.alertChannel) {
-      const quote = (content || files.map((a) => a.filename).join('\n')).slice(0, 1000).replace(/^/gm, '> ');
-      const where = message ? `<@${member.id}> in <#${message.channelId}>` : `the name of <@${member.id}>`;
+      const quote = (content || files.map((a) => a.filename).join('\n')).slice(0, 1000).trimEnd().replace(/^/gm, '> ');
+      const where = message ? `<@${member.id}> in <#${message.channelId}>${message.paste ? ` (in the paste they linked, <https://${message.paste}>)` : ''}` : `the name of <@${member.id}>`;
       // No pings: the quote is the member's own text (a mention spam rule's alert would ping everyone it mentioned again).
       await client.channels.send(rule.alertChannel, { content: `🛡️ AutoMod **${rule.name}** flagged ${where}${done.length ? ` (${done.join(', ')})` : ''}.\nMatched: \`${String(hit).replace(/`/g, "'").slice(0, 100)}\`\n${quote}`, allowedMentions: { parse: [] } })
         .catch((e) => console.error(`automod alert: ${e.message}`));
